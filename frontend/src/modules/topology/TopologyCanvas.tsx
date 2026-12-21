@@ -14,6 +14,7 @@ import { assetsApi } from '@/api/assets'
 import { printersApi } from '@/api/printers'
 import { apiErrorMessage } from '@/api/client'
 import type { TopoEdge, TopoNode } from '@/types/topology'
+import { iconUrl } from '@/utils/iconUrl'
 import type { Device, Icon } from '@/types/assets'
 import type { Printer } from '@/types/printers'
 
@@ -102,9 +103,9 @@ export default function TopologyCanvas({
   const selectedIdRef = useRef<number | null>(selectedId)
   selectedIdRef.current = selectedId
 
-  const iconUrl = (iconId: number | null): string | undefined => {
+  const resolveIconUrl = (iconId: number | null): string | undefined => {
     const icon = icons.find((i) => i.id === iconId)
-    return icon ? `/icons/${icon.file_path}` : undefined
+    return icon ? iconUrl(icon.file_path) : undefined
   }
 
   // 节点接口徽标：Cytoscape 不支持节点角标，改用 DOM 浮层渲染在节点右上角
@@ -544,7 +545,7 @@ export default function TopologyCanvas({
             : `${n.node_type === 'printer'
               ? (n.printer_name ?? n.device_name ?? n.name)
               : (n.device_name ?? n.name)}\n${subLabelFor(n)}`,
-          iconUrl: n.is_group ? undefined : iconUrl(n.icon_id),
+          iconUrl: n.is_group ? undefined : resolveIconUrl(n.icon_id),
           status: n.status ?? '',
           type: n.is_group ? 'group'
             : n.node_type === 'point' ? 'point'
@@ -1206,7 +1207,7 @@ export default function TopologyCanvas({
               onClick={() => addDeviceNode(device)}
               style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '8px 12px', cursor: 'pointer', borderBottom: '1px solid #f0f0f0' }}
             >
-              {device.icon && <img src={`/icons/${device.icon.file_path}`} alt="" style={{ width: 32, height: 32, objectFit: 'contain' }} />}
+              {device.icon && <img src={iconUrl(device.icon.file_path)} alt="" style={{ width: 32, height: 32, objectFit: 'contain' }} />}
               <div>
                 <div>{device.name}</div>
                 <div style={{ fontSize: 11, color: '#888' }}>{device.device_type} · {device.management_ip ?? '无 IP'}</div>
@@ -1292,7 +1293,7 @@ export default function TopologyCanvas({
                   background: pointIconId === icon.id ? '#e6f4ff' : '#fff',
                 }}
               >
-                <img src={`/icons/${icon.file_path}`} alt="" style={{ width: 34, height: 34, objectFit: 'contain' }} />
+                <img src={iconUrl(icon.file_path)} alt="" style={{ width: 34, height: 34, objectFit: 'contain' }} />
                 <span style={{ fontSize: 11, textAlign: 'center' }}>{icon.name_zh ?? icon.icon_id}</span>
               </div>
             ))}

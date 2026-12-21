@@ -40,6 +40,10 @@ from app.services.printer_scheduler import (
 DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 ICONS_DIR = PROJECT_ROOT / "resources" / "icons"
 FLOORPLANS_DIR = PROJECT_ROOT / "resources" / "floorplans"
+# 图标/底图目录必须存在：发行版若只拷贝了部分资源，缺失时创建空目录，
+# 保证 /icons 路由始终挂载。否则请求会落到 SPA fallback 返回 HTML，
+# 浏览器 <img> 无法解析即显示破图（alt 文本）。
+ICONS_DIR.mkdir(parents=True, exist_ok=True)
 FLOORPLANS_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -109,9 +113,8 @@ app.add_exception_handler(Exception, unhandled_error_handler)
 # API 路由（优先于静态资源）
 app.include_router(api_router)
 
-# 图标静态托管
-if ICONS_DIR.exists():
-    app.mount("/icons", StaticFiles(directory=str(ICONS_DIR)), name="icons")
+# 图标静态托管（无条件挂载；目录已在上方确保存在）
+app.mount("/icons", StaticFiles(directory=str(ICONS_DIR)), name="icons")
 
 # 室内平面图底图静态托管
 app.mount("/floorplans", StaticFiles(directory=str(FLOORPLANS_DIR)), name="floorplans")

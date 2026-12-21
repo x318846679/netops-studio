@@ -7,6 +7,7 @@ import { assetsApi } from '@/api/assets'
 import { apiErrorMessage } from '@/api/client'
 import type { Device, RdpSessionResult } from '@/types/assets'
 import { buildRdpFile, deviceWebUrl } from '@/types/assets'
+import { iconUrl } from '@/utils/iconUrl'
 import DeviceForm from './DeviceForm'
 import DeviceImportDrawer from './DeviceImportDrawer'
 import DeviceDetail from './DeviceDetail'
@@ -188,7 +189,7 @@ export default function Devices() {
     {
       title: '图标', dataIndex: 'icon', width: 70,
       render: (icon: Device['icon']) => icon
-        ? <img src={`/icons/${icon.file_path}`} alt={icon.original_name} style={{ width: 36, height: 36, objectFit: 'contain' }} />
+        ? <img src={iconUrl(icon.file_path)} alt={icon.original_name} style={{ width: 36, height: 36, objectFit: 'contain' }} />
         : <span style={{ color: '#bbb' }}>无</span>,
     },
     { title: '设备名称', dataIndex: 'name', render: (v: string, r: Device) => <a onClick={() => setDetailId(r.id)}>{v}</a> },

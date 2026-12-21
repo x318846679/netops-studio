@@ -18,6 +18,7 @@ import { printersApi } from '@/api/printers'
 import { apiErrorMessage } from '@/api/client'
 import type { Device, Icon } from '@/types/assets'
 import type { Printer } from '@/types/printers'
+import { iconUrl } from '@/utils/iconUrl'
 import type {
   FloorPlan, FloorPlanElement, FloorPlanRemoteTarget,
 } from '@/types/floorplans'
@@ -114,7 +115,7 @@ function FloorPlanIconPicker({
                     padding: 4, cursor: 'pointer', display: 'flex', flexDirection: 'column', alignItems: 'center',
                   }}
                 >
-                  <img src={`/icons/${icon.file_path}`} alt="" style={{ width: 34, height: 34, objectFit: 'contain' }} />
+                  <img src={iconUrl(icon.file_path)} alt="" style={{ width: 34, height: 34, objectFit: 'contain' }} />
                   <span style={{
                     fontSize: 10, marginTop: 2, maxWidth: 58,
                     overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
@@ -706,7 +707,7 @@ export default function FloorPlanCanvas({ plan, onBack, onChanged, onRemoteLogin
             <>
               <rect x={x - size / 2 - 2} y={y - size / 2 - 2} width={size + 4} height={size + 4} rx={5}
                 fill="#fff" stroke={el.fill ?? '#d9d9d9'} strokeWidth={1.5} pointerEvents="none" />
-              <image href={`/icons/${el.icon}`} x={x - size / 2} y={y - size / 2}
+              <image href={iconUrl(el.icon)} x={x - size / 2} y={y - size / 2}
                 width={size} height={size} preserveAspectRatio="xMidYMid meet" pointerEvents="none" />
             </>
           ) : (

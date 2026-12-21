@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Empty, Input, Segmented, Spin } from 'antd'
 import { assetsApi } from '@/api/assets'
 import type { Icon } from '@/types/assets'
+import { iconUrl } from '@/utils/iconUrl'
 
 interface Props {
   value?: number | null
@@ -77,7 +78,7 @@ export default function IconPicker({ value, onChange }: Props) {
                     alignItems: 'center',
                   }}
                 >
-                  <img src={`/icons/${icon.file_path}`} alt={icon.original_name} style={{ width: 40, height: 40, objectFit: 'contain' }} />
+                  <img src={iconUrl(icon.file_path)} alt={icon.original_name} style={{ width: 40, height: 40, objectFit: 'contain' }} />
                   <span style={{ fontSize: 10, marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 58 }}>
                     {icon.name_zh ?? icon.original_name}
                   </span>

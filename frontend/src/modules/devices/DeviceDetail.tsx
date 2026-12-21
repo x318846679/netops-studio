@@ -6,6 +6,7 @@ import { assetsApi } from '@/api/assets'
 import { apiErrorMessage } from '@/api/client'
 import type { Device, DeviceInterface } from '@/types/assets'
 import { deviceWebUrl } from '@/types/assets'
+import { iconUrl } from '@/utils/iconUrl'
 
 interface Props {
   deviceId: number | null
@@ -93,7 +94,7 @@ export default function DeviceDetail({ deviceId, onClose, onChanged }: Props) {
             children: (
               <div>
                 <Space style={{ marginBottom: 16 }}>
-                  {device.icon && <img src={`/icons/${device.icon.file_path}`} alt="icon" style={{ width: 56, height: 56, objectFit: 'contain' }} />}
+                  {device.icon && <img src={iconUrl(device.icon.file_path)} alt="icon" style={{ width: 56, height: 56, objectFit: 'contain' }} />}
                   <div>
                     <Typography.Title level={4} style={{ margin: 0 }}>{device.name}</Typography.Title>
                     <Badge color={STATUS_COLORS[device.status] ?? 'default'} text={device.status} />
