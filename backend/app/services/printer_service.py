@@ -17,7 +17,8 @@ from app.models.printers import (
     PrinterDriver, PrinterTestPrint,
 )
 from app.schemas.printers import ConsumableChangeIn, ConsumableIn, PrinterCreate, PrinterUpdate
-from app.services import printer_alert_service, printer_collector, printer_history_service
+from app.security import credential_vault
+from app.services import printer_alert_service, printer_collector, printer_history_service, printer_ipp
 
 PRINTER_DIR = PROJECT_ROOT / "resources" / "printers"
 DRIVER_DIR = PRINTER_DIR / "drivers"
@@ -52,10 +53,28 @@ def list_printers(db: Session, keyword: str | None = None, status: str | None = 
     return list(db.scalars(stmt.order_by(Printer.id)).all())
 
 
+def _apply_pjl_password(printer: Printer, password: str | None) -> None:
+    """加密写入 PJL 作业密码；None 表示不改，空串表示清除。"""
+    if password is None:
+        return
+    if password == "":
+        printer.pjl_password_cipher = None
+        printer.pjl_password_nonce = None
+        printer.pjl_password_key_source = None
+        return
+    ciphertext, nonce, key_source = credential_vault.encrypt_secret(password)
+    printer.pjl_password_cipher = ciphertext
+    printer.pjl_password_nonce = nonce
+    printer.pjl_password_key_source = key_source
+
+
 def create_printer(db: Session, payload: PrinterCreate, user_id: int | None = None) -> Printer:
     if db.scalar(select(Printer).where(Printer.code == payload.code)):
         raise ConflictError(f"资产编号已存在：{payload.code}")
-    printer = Printer(**payload.model_dump(), created_by_id=user_id)
+    data = payload.model_dump()
+    pjl_password = data.pop("pjl_password", None)
+    printer = Printer(**data, created_by_id=user_id)
+    _apply_pjl_password(printer, pjl_password)
     db.add(printer)
     db.flush()
     return printer
@@ -64,11 +83,13 @@ def create_printer(db: Session, payload: PrinterCreate, user_id: int | None = No
 def update_printer(db: Session, printer_id: int, payload: PrinterUpdate) -> Printer:
     printer = _get_printer(db, printer_id)
     data = payload.model_dump(exclude_unset=True)
+    pjl_password = data.pop("pjl_password", None)
     if "code" in data and data["code"] != printer.code:
         if db.scalar(select(Printer).where(Printer.code == data["code"])):
             raise ConflictError(f"资产编号已存在：{data['code']}")
     for key, value in data.items():
         setattr(printer, key, value)
+    _apply_pjl_password(printer, pjl_password)
     db.flush()
     return printer
 
@@ -257,8 +278,28 @@ def apply_oid_override(db: Session, printer_id: int, key: str, oid: str) -> Prin
 
 # ---------- 远程操作 ----------
 
+def get_queue(printer_id: int) -> dict:
+    """查询设备内部打印队列（IPP Get-Jobs，只读）。"""
+    printer = _get_printer_for_io(printer_id)
+    result = printer_ipp.get_jobs(printer.ip, timeout=float(printer.snmp_timeout or 3.0))
+    result["printer_id"] = printer_id
+    result["queried_at"] = printer_collector.now_text()
+    return result
+
+
 def clear_jobs(printer_id: int) -> str:
-    return printer_collector.clear_jobs(_get_printer_for_io(printer_id))
+    printer = _get_printer_for_io(printer_id)
+    pjl_password = None
+    if printer.pjl_password_cipher:
+        try:
+            pjl_password = credential_vault.decrypt_secret(
+                printer.pjl_password_cipher,
+                printer.pjl_password_nonce or "",
+                printer.pjl_password_key_source or "",
+            )
+        except credential_vault.CredentialVaultError:
+            raise RuntimeError("PJL 作业密码无法解密，请检查凭据主密钥或在台账中重新录入密码")
+    return printer_collector.clear_jobs(printer, pjl_password=pjl_password)
 
 
 def send_test_print(db: Session, printer_id: int, operator_id: int | None) -> PrinterTestPrint:

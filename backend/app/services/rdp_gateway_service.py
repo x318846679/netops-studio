@@ -51,10 +51,12 @@ def get_or_create_gateway_key() -> bytes:
                 return key
         except (ValueError, OSError):
             pass
-    key = secrets.token_bytes(32)
+    # 32 字节随机数转标准 Base64：与 rdp-gateway/server.js 的
+    # Buffer.from(text, 'base64').length === 32 校验 100% 匹配。
+    key = base64.b64encode(os.urandom(32)).decode("ascii")
     KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    KEY_FILE.write_text(base64.b64encode(key).decode("ascii"), encoding="ascii")
-    return key
+    KEY_FILE.write_text(key, encoding="ascii")
+    return base64.b64decode(key)
 
 
 def _encrypt_settings(settings: dict, key: bytes) -> str:

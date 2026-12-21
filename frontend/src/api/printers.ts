@@ -2,7 +2,7 @@ import { api } from './client'
 import type {
   Consumable, ConsumableChange, Printer, PrinterAiDiagnosis, PrinterAlert,
   PrinterAlertSetting, PrinterCost, PrinterDashboard, PrinterDiagnosis,
-  PrinterDriver, PrinterInspection, PrinterOidProbe, PrinterReliabilityOverview,
+  PrinterDriver, PrinterInspection, PrinterOidProbe, PrinterQueue, PrinterReliabilityOverview,
   PrinterTimeline, PublicPrinter, TestPrintRecord,
 } from '@/types/printers'
 
@@ -59,6 +59,8 @@ export const printersApi = {
   bindDriver: (printerId: number, driverId: number | null) =>
     api.post<Printer>(`/printers/${printerId}/bind-driver`, { driver_id: driverId }).then((r) => r.data),
 
+  queue: (printerId: number) =>
+    api.get<PrinterQueue>(`/printers/${printerId}/queue`).then((r) => r.data),
   clearJobs: (printerId: number) =>
     api.post<{ ok: boolean; message: string; detail?: string }>(`/printers/${printerId}/clear-jobs`).then((r) => r.data),
   testPrint: (printerId: number) =>

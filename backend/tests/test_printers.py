@@ -10,7 +10,7 @@ from app.core.database import SessionLocal
 from app.models.printers import Printer, PrinterStatusEvent, PrinterTestPrint
 from app.services import (
     printer_ai_service, printer_alert_service, printer_collector,
-    printer_history_service,
+    printer_history_service, printer_ipp,
 )
 
 _seq = count(1)
@@ -601,5 +601,183 @@ def test_driver_upload_and_self_service(client: TestClient):
         assert public.json()["driver"]["id"] == driver_id
 
         assert client.delete(f"/api/v1/printers/drivers/{driver_id}", headers=headers).status_code == 200
+    finally:
+        assert client.delete(f"/api/v1/printers/{pid}", headers=headers).status_code == 200
+
+
+def test_pjl_password_encrypted_and_not_exposed(client: TestClient):
+    """PJL 作业密码加密入库，接口只回传是否已设置，不回传明文/密文。"""
+    headers = _auth(client)
+    plaintext = "MyPjl#2026"
+    resp = client.post("/api/v1/printers", headers=headers, json={
+        "code": _unique("PRN"), "name": _unique("PJLPWD"), "ip": "192.0.2.71",
+        "pjl_password": plaintext,
+    })
+    assert resp.status_code == 200, resp.text
+    pid = resp.json()["id"]
+    try:
+        # 列表与详情都不得出现明文或密文列，只给标志
+        listed = client.get("/api/v1/printers", headers=headers).json()
+        list_item = next(item for item in listed if item["id"] == pid)
+        for data in (
+            resp.json(),
+            client.get(f"/api/v1/printers/{pid}", headers=headers).json(),
+            list_item,
+        ):
+            assert data.get("has_pjl_password") is True
+            assert "pjl_password" not in data
+            assert "pjl_password_cipher" not in data
+            assert plaintext not in str(data)
+
+        # 数据库里只存密文，不存明文
+        with SessionLocal() as db:
+            row = db.get(Printer, pid)
+            assert row.pjl_password_cipher
+            assert row.pjl_password_nonce
+            assert row.pjl_password_key_source
+            assert plaintext not in (row.pjl_password_cipher or "")
+
+        # 传空串清除密码
+        cleared = client.put(f"/api/v1/printers/{pid}", headers=headers,
+                             json={"pjl_password": ""})
+        assert cleared.status_code == 200, cleared.text
+        assert cleared.json()["has_pjl_password"] is False
+        with SessionLocal() as db:
+            row = db.get(Printer, pid)
+            assert row.pjl_password_cipher is None
+    finally:
+        assert client.delete(f"/api/v1/printers/{pid}", headers=headers).status_code == 200
+
+
+def test_clear_jobs_with_pjl_password(client: TestClient, monkeypatch):
+    """清队列时若配置了 PJL 密码，PJL 指令须携带作业密码。"""
+    headers = _auth(client)
+    pid = _create_printer(client, headers, ip="192.0.2.72")
+    sent: list[bytes] = []
+    monkeypatch.setattr(printer_collector, "_socket_send",
+                        lambda ip, port, payload, timeout=3.0: sent.append(payload))
+    try:
+        # 未配置密码：不带密码行
+        plain = client.post(f"/api/v1/printers/{pid}/clear-jobs", headers=headers)
+        assert plain.status_code == 200, plain.text
+        assert plain.json()["ok"] is True
+        assert b"PASSWORD" not in sent[-1]
+
+        # 配置密码后：PJL 指令带作业密码
+        client.put(f"/api/v1/printers/{pid}", headers=headers, json={"pjl_password": "secret123"})
+        withpwd = client.post(f"/api/v1/printers/{pid}/clear-jobs", headers=headers)
+        assert withpwd.status_code == 200, withpwd.text
+        assert b'@PJL JOB PASSWORD="secret123"' in sent[-1]
+        assert "含作业密码" in withpwd.json()["message"]
+    finally:
+        assert client.delete(f"/api/v1/printers/{pid}", headers=headers).status_code == 200
+
+
+def test_pjl_password_line_security(monkeypatch):
+    """PJL 密码行：转义引号/反斜杠，拒绝换行控制字符与超长。"""
+    line = printer_collector._pjl_password_line('a"b\\c')
+    assert line == b'@PJL JOB PASSWORD="a\\"b\\\\c"\r\n'
+    assert printer_collector._pjl_password_line(None) == b""
+    assert printer_collector._pjl_password_line("   ") == b""
+    for bad in ("line\njob", "esc\x1b", "ctrl\x01", "x" * 129):
+        try:
+            printer_collector._pjl_password_line(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"非法 PJL 密码应被拒绝：{bad!r}")
+
+
+def _ipp_attr(tag: int, name: str, value: bytes) -> bytes:
+    name_b = name.encode("utf-8")
+    return bytes([tag]) + len(name_b).to_bytes(2, "big") + name_b + len(value).to_bytes(2, "big") + value
+
+
+def _ipp_response(jobs: list[list[tuple[int, str, bytes]]], status: int = 0) -> bytes:
+    import struct
+    body = bytearray(b"\x01\x01" + struct.pack(">H", status) + struct.pack(">I", 1))
+    body.append(0x01)  # operation attributes
+    for attrs in jobs:
+        body.append(0x02)  # job attributes group
+        for tag, name, value in attrs:
+            body += _ipp_attr(tag, name, value)
+    body.append(0x03)
+    return bytes(body)
+
+
+def test_ipp_get_jobs_request():
+    """IPP Get-Jobs 请求构造：操作码、printer-uri、which-jobs 正确。"""
+    import struct
+    body = printer_ipp.build_get_jobs_request("ipp://192.0.2.80:631/ipp/print", request_id=7)
+    assert body[:2] == b"\x01\x01"
+    assert struct.unpack(">H", body[2:4])[0] == 0x0002
+    assert struct.unpack(">I", body[4:8])[0] == 7
+    assert b"printer-uri" in body and b"ipp://192.0.2.80:631/ipp/print" in body
+    assert b"which-jobs" in body and b"not-completed" in body
+    assert body[-1] == 0x03
+
+
+def test_ipp_parse_jobs_and_format():
+    """解析多作业响应并映射为中文状态；name-length=0 追加值语义正确。"""
+    import struct
+    attrs_job1 = [
+        (0x21, "job-id", struct.pack(">I", 42)),
+        (0x42, "job-name", "月度报告.pdf".encode("utf-8")),
+        (0x23, "job-state", struct.pack(">I", 5)),  # processing
+        (0x44, "job-state-reasons", b"job-printing"),
+        (0x21, "job-media-sheets-completed", struct.pack(">I", 3)),
+        (0x42, "job-originating-user-name", b"zhangsan"),
+    ]
+    attrs_job2 = [
+        (0x21, "job-id", struct.pack(">I", 43)),
+        (0x42, "job-name", b"scan.pdf"),
+        (0x23, "job-state", struct.pack(">I", 3)),  # pending
+    ]
+    parsed = printer_ipp.parse_get_jobs_response(_ipp_response([attrs_job1, attrs_job2]))
+    assert parsed["status"] == 0
+    assert len(parsed["jobs"]) == 2
+    j1 = printer_ipp._format_job(parsed["jobs"][0])
+    assert j1["job_id"] == 42
+    assert j1["name"] == "月度报告.pdf"
+    assert j1["state"] == "打印中"
+    assert j1["state_code"] == 5
+    assert j1["user"] == "zhangsan"
+    assert j1["pages"] == 3
+    j2 = printer_ipp._format_job(parsed["jobs"][1])
+    assert j2["state"] == "待处理"
+    assert j2["pages"] is None
+
+
+def test_queue_endpoint(client: TestClient, monkeypatch):
+    """查看队列 API：支持时返回作业列表，不支持时返回友好提示。"""
+    import struct
+    headers = _auth(client)
+    pid = _create_printer(client, headers, ip="192.0.2.81")
+    try:
+        attrs = [
+            (0x21, "job-id", struct.pack(">I", 9)),
+            (0x42, "job-name", b"queue-test.pdf"),
+            (0x23, "job-state", struct.pack(">I", 5)),
+        ]
+        monkeypatch.setattr(printer_ipp, "_ipp_request",
+                            lambda ip, port, path, body, timeout: _ipp_response([attrs]))
+        resp = client.get(f"/api/v1/printers/{pid}/queue", headers=headers)
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["printer_id"] == pid
+        assert data["supported"] is True
+        assert len(data["jobs"]) == 1
+        assert data["jobs"][0]["name"] == "queue-test.pdf"
+        assert data["jobs"][0]["state"] == "打印中"
+        assert data["queried_at"]
+
+        # IPP 不可达：supported=False，jobs 为空
+        def boom(*a, **k):
+            raise OSError("unreachable")
+        monkeypatch.setattr(printer_ipp, "_ipp_request", boom)
+        resp2 = client.get(f"/api/v1/printers/{pid}/queue", headers=headers)
+        assert resp2.status_code == 200
+        assert resp2.json()["supported"] is False
+        assert resp2.json()["jobs"] == []
     finally:
         assert client.delete(f"/api/v1/printers/{pid}", headers=headers).status_code == 200

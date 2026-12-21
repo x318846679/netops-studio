@@ -15,7 +15,7 @@ from app.schemas.printers import (
     ConsumableChangeIn, ConsumableIn, DriverBindIn, PrinterAiDiagnosisOut,
     PrinterAlertSettingIn, PrinterCreate, PrinterDiagnosisOut, PrinterInspectionOut,
     PrinterOidApplyIn, PrinterOidProbeIn, PrinterOidProbeOut, PrinterOut,
-    PrinterReliabilityOverviewOut, PrinterTimelineOut, PrinterUpdate,
+    PrinterQueueOut, PrinterReliabilityOverviewOut, PrinterTimelineOut, PrinterUpdate,
 )
 from app.services import (
     printer_ai_service, printer_alert_service, printer_collector,
@@ -29,20 +29,28 @@ READ = require_permission("printer:read")
 WRITE = require_permission("printer:write")
 
 
-@router.get("", summary="打印机列表")
+def _audit_payload(payload) -> dict:
+    """审计日志脱敏：不记录 PJL 作业密码明文。"""
+    data = payload.model_dump(exclude_unset=True)
+    if data.get("pjl_password") is not None:
+        data["pjl_password"] = "***" if data["pjl_password"] else "(已清除)"
+    return data
+
+
+@router.get("", summary="打印机列表", response_model=list[PrinterOut])
 def list_printers(keyword: str | None = None, status: str | None = None,
                   brand: str | None = None, db: Session = Depends(get_db),
                   _user: User = Depends(READ)):
     return printer_service.list_printers(db, keyword, status, brand)
 
 
-@router.post("", summary="新增打印机")
+@router.post("", summary="新增打印机", response_model=PrinterOut)
 def create_printer(payload: PrinterCreate, db: Session = Depends(get_db),
                    user: User = Depends(WRITE)):
     printer = printer_service.create_printer(db, payload, user.id)
     log_action(db, "printer.create", user_id=user.id, username=user.username,
                target_type="printer", target_id=printer.id,
-               after=payload.model_dump(), commit=False)
+               after=_audit_payload(payload), commit=False)
     db.commit()
     db.refresh(printer)
     return printer
@@ -204,19 +212,19 @@ def delete_driver(driver_id: int, db: Session = Depends(get_db),
     return {"ok": True}
 
 
-@router.get("/{printer_id}", summary="打印机详情")
+@router.get("/{printer_id}", summary="打印机详情", response_model=PrinterOut)
 def get_printer(printer_id: int, db: Session = Depends(get_db),
                 _user: User = Depends(READ)):
     return printer_service._get_printer(db, printer_id)
 
 
-@router.put("/{printer_id}", summary="更新打印机")
+@router.put("/{printer_id}", summary="更新打印机", response_model=PrinterOut)
 def update_printer(printer_id: int, payload: PrinterUpdate, db: Session = Depends(get_db),
                    user: User = Depends(WRITE)):
     printer = printer_service.update_printer(db, printer_id, payload)
     log_action(db, "printer.update", user_id=user.id, username=user.username,
                target_type="printer", target_id=printer.id,
-               after=payload.model_dump(exclude_unset=True), commit=False)
+               after=_audit_payload(payload), commit=False)
     db.commit()
     db.refresh(printer)
     return printer
@@ -348,6 +356,14 @@ def bind_driver(printer_id: int, payload: DriverBindIn, db: Session = Depends(ge
     db.commit()
     db.refresh(printer)
     return printer
+
+
+@router.get("/{printer_id}/queue", summary="查看设备内部打印队列",
+            response_model=PrinterQueueOut)
+def get_queue(printer_id: int, db: Session = Depends(get_db),
+              _user: User = Depends(READ)):
+    printer_service._get_printer(db, printer_id)
+    return printer_service.get_queue(printer_id)
 
 
 @router.post("/{printer_id}/clear-jobs", summary="远程清空打印队列")

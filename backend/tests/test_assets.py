@@ -517,3 +517,26 @@ def test_h5_rdp_saved_credentials(client: TestClient, monkeypatch, tmp_path):
     )
     assert missing.status_code == 409
     assert "密码" in missing.json()["message"]
+
+
+def test_spa_fallback_missing_dist_is_actionable(monkeypatch, tmp_path):
+    """发行版回归：dist 未构建时根路径应给出可操作提示，而非裸 {"detail":"Not Found"}。"""
+    from fastapi.responses import HTMLResponse
+
+    from app import main
+
+    monkeypatch.setattr(main, "DIST_DIR", tmp_path / "missing-dist")
+    resp = main.spa_fallback("")
+    assert isinstance(resp, HTMLResponse)
+    assert resp.status_code == 503
+    assert "npm run build" in resp.body.decode("utf-8")
+    assert b'"detail"' not in resp.body
+
+    # dist 存在时正常返回 index.html
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<html>ok</html>", encoding="utf-8")
+    monkeypatch.setattr(main, "DIST_DIR", dist)
+    resp2 = main.spa_fallback("")
+    assert resp2.status_code == 200
+    assert resp2.path == dist / "index.html"

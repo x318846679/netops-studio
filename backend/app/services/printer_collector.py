@@ -560,15 +560,39 @@ def send_test_page(printer) -> None:
     _socket_send(printer.ip, printer.print_port or 9100, _PJL_TEST_PAGE)
 
 
-def clear_jobs(printer) -> str:
-    """远程清空打印队列/复位：发送 PJL UJOB ALL + RESET。"""
-    _socket_send(printer.ip, printer.print_port or 9100, _PJL_CLEAR)
-    return "已向打印端口发送 PJL 作业取消与复位指令"
+def _pjl_password_line(password: str | None) -> bytes:
+    """生成 PJL 作业密码指令；拒绝换行/控制字符，防止注入额外 PJL 命令。"""
+    if not password:
+        return b""
+    clean = password.strip()
+    if not clean:
+        return b""
+    if len(clean) > 128 or any(ch in clean for ch in "\r\n\x1b") or any(ord(ch) < 32 for ch in clean):
+        raise ValueError("PJL 作业密码含非法字符或超长，已拒绝发送")
+    escaped = clean.replace("\\", "\\\\").replace('"', '\\"')
+    return f'@PJL JOB PASSWORD="{escaped}"\r\n'.encode("ascii", errors="ignore")
+
+
+def clear_jobs(printer, pjl_password: str | None = None) -> str:
+    """远程清空打印队列/复位：发送 PJL UJOB ALL + RESET。
+
+    带 PJL 作业密码的机型会在作业头插入 ``@PJL JOB PASSWORD``，
+    否则受密码保护的作业不会被取消。
+    """
+    payload = _PJL_CLEAR
+    password_line = _pjl_password_line(pjl_password)
+    if password_line:
+        payload = (
+            b"\x1b%-12345X@PJL JOB\r\n" + password_line
+            + b"@PJL UJOB ALL\r\n@PJL RESET\r\n\x1b%-12345X"
+        )
+    _socket_send(printer.ip, printer.print_port or 9100, payload)
+    return "已向打印端口发送 PJL 作业取消与复位指令（含作业密码）" if password_line else "已向打印端口发送 PJL 作业取消与复位指令"
 
 __all__ = [
     "collect", "diagnose", "decode_error_state", "normalize_oid", "ping_host",
     "probe_oid", "probe_port", "probe_compatibility", "snmp_get", "snmp_get_int",
-    "snmp_status_text", "send_test_page", "clear_jobs", "now_text",
+    "snmp_status_text", "send_test_page", "clear_jobs", "_pjl_password_line", "now_text",
     "COMPATIBILITY_OIDS", "OID_SYS_DESCR", "OID_SYS_NAME", "OID_INPUT_STATUS",
     "OID_OUTPUT_STATUS", "OID_ALERT_CODE", "OID_SERIAL",
 ]

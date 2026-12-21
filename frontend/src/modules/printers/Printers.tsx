@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
-  Alert, Button, Card, Col, Collapse, Descriptions, Divider, Drawer, Form, Input, InputNumber,
+  Alert, Button, Card, Checkbox, Col, Collapse, Descriptions, Divider, Drawer, Form, Input, InputNumber,
   message, Modal, Popconfirm, Progress, Row, Select, Space, Statistic, Table, Tabs, Tag,
   Tooltip, Upload,
 } from 'antd'
 import type { TableProps } from 'antd'
 import {
   AlertOutlined, DeleteOutlined, EditOutlined, FileSearchOutlined, PlusOutlined,
-  QrcodeOutlined, ReloadOutlined, SettingOutlined, ThunderboltOutlined, UploadOutlined,
+  QrcodeOutlined, ReloadOutlined, SettingOutlined, ThunderboltOutlined, UnorderedListOutlined,
+  UploadOutlined,
 } from '@ant-design/icons'
 import { printersApi } from '@/api/printers'
 import { apiErrorMessage } from '@/api/client'
 import type {
   Consumable, Printer, PrinterAiDiagnosis, PrinterAlert, PrinterAlertSetting,
   PrinterCost, PrinterDiagnosis, PrinterDiagnosisItem, PrinterDriver,
-  PrinterFaultEpisode, PrinterInspection, PrinterOidSuggestion,
+  PrinterFaultEpisode, PrinterInspection, PrinterOidSuggestion, PrinterQueue,
   PrinterReliabilityItem, PrinterReliabilityOverview, PrinterStatusEvent,
   PrinterTimeline, TestPrintRecord,
 } from '@/types/printers'
@@ -86,6 +87,10 @@ export default function Printers() {
   const [diagnosing, setDiagnosing] = useState(false)
   const [aiReport, setAiReport] = useState<PrinterAiDiagnosis | null>(null)
   const [aiAnalyzing, setAiAnalyzing] = useState(false)
+  const [queueOpen, setQueueOpen] = useState(false)
+  const [queue, setQueue] = useState<PrinterQueue | null>(null)
+  const [queueLoading, setQueueLoading] = useState(false)
+  const [queueTargetId, setQueueTargetId] = useState<number | null>(null)
   const [reliability, setReliability] = useState<PrinterReliabilityOverview | null>(null)
   const [timeline, setTimeline] = useState<PrinterTimeline | null>(null)
   const [historyDays, setHistoryDays] = useState(30)
@@ -171,12 +176,19 @@ export default function Printers() {
 
   const openEdit = (printer: Printer) => {
     setEditTarget(printer)
-    form.setFieldsValue(printer)
+    form.setFieldsValue({ ...printer, pjl_password: undefined, clear_pjl_password: false })
     setFormOpen(true)
   }
 
   const savePrinter = async () => {
     const values = await form.validateFields()
+    // PJL 密码：勾选清除时提交空串；否则仅在新输入时提交，留空表示不改动
+    const clearPjl = values.clear_pjl_password === true
+    const pjlInput = typeof values.pjl_password === 'string' ? values.pjl_password.trim() : ''
+    delete values.clear_pjl_password
+    if (clearPjl) values.pjl_password = ''
+    else if (pjlInput) values.pjl_password = pjlInput
+    else delete values.pjl_password
     setSaving(true)
     try {
       if (editTarget) await printersApi.update(editTarget.id, values)
@@ -221,6 +233,25 @@ export default function Printers() {
     } catch (e) {
       message.error(apiErrorMessage(e))
     }
+  }
+
+  const loadQueue = async (printerId: number) => {
+    setQueueLoading(true)
+    try {
+      const res = await printersApi.queue(printerId)
+      setQueue(res)
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    } finally {
+      setQueueLoading(false)
+    }
+  }
+
+  const openQueue = (printer: Printer) => {
+    setQueue(null)
+    setQueueTargetId(printer.id)
+    setQueueOpen(true)
+    void loadQueue(printer.id)
   }
 
   const clearJobs = async (printer: Printer) => {
@@ -420,12 +451,14 @@ export default function Printers() {
     { title: '总印量', dataIndex: 'total_pages', width: 90, sorter: (a, b) => a.total_pages - b.total_pages },
     { title: '最近故障', dataIndex: 'last_error', render: (v: string | null) => v ? <Tag color="red">{v}</Tag> : '-' },
     {
-      title: '操作', key: 'actions', width: 300,
+      title: '操作', key: 'actions', width: 360,
       render: (_v, r) => (
         <Space size={2} wrap>
           <Tooltip title="立即采集"><Button size="small" icon={<ReloadOutlined />} onClick={() => void refreshOne(r)} /></Tooltip>
           <Tooltip title="一键诊断（设备侧）"><Button size="small" icon={<FileSearchOutlined />}
             loading={diagnosing && detail?.id === r.id} onClick={() => void runDiagnosis(r)}>诊断</Button></Tooltip>
+          <Tooltip title="查看设备内部打印队列"><Button size="small" icon={<UnorderedListOutlined />}
+            onClick={() => openQueue(r)}>看队列</Button></Tooltip>
           <Tooltip title="远程清空队列"><Button size="small" onClick={() => void clearJobs(r)}>清队列</Button></Tooltip>
           <Tooltip title="测试打印并验证"><Button size="small" type="primary" ghost loading={trackingId !== null}
             onClick={() => void startTestPrint(r)}>测试打印</Button></Tooltip>
@@ -683,10 +716,16 @@ export default function Printers() {
                     <Descriptions.Item label="总印量">{detail.total_pages}</Descriptions.Item>
                     <Descriptions.Item label="最近采集">{detail.last_seen_at ?? '-'}</Descriptions.Item>
                     <Descriptions.Item label="最近故障" span={2}>{detail.last_error ?? '无'}</Descriptions.Item>
+                    <Descriptions.Item label="PJL 作业密码">
+                      <Tag color={detail.has_pjl_password ? 'green' : 'default'}>
+                        {detail.has_pjl_password ? '已设置（清队列自动携带）' : '未设置'}
+                      </Tag>
+                    </Descriptions.Item>
                     <Descriptions.Item label="备注" span={2}>{detail.notes ?? '-'}</Descriptions.Item>
                   </Descriptions>
                   <Divider orientation="left">远程操作</Divider>
                   <Space wrap>
+                    <Button icon={<UnorderedListOutlined />} onClick={() => openQueue(detail)}>查看队列</Button>
                     <Button icon={<ThunderboltOutlined />} onClick={() => void clearJobs(detail)}>清空打印队列 / 复位</Button>
                     <Button type="primary" loading={trackingId !== null} onClick={() => void startTestPrint(detail)}>测试打印并验证</Button>
                     {detail.admin_url && <Button href={detail.admin_url} target="_blank">打开管理后台</Button>}
@@ -978,9 +1017,65 @@ export default function Printers() {
             <Col span={12}><Form.Item name="snmp_community" label="SNMP Community"><Input /></Form.Item></Col>
             <Col span={12}><Form.Item name="print_port" label="打印端口"><InputNumber min={1} max={65535} style={{ width: '100%' }} /></Form.Item></Col>
             <Col span={24}><Form.Item name="admin_url" label="管理后台地址"><Input placeholder="http://192.168.1.50" /></Form.Item></Col>
+            <Col span={16}>
+              <Form.Item name="pjl_password" label="PJL 作业密码"
+                extra={editTarget
+                  ? (editTarget.has_pjl_password ? '已设置密码（加密保存）；留空表示不改动，输入新值将覆盖。' : '未设置；部分机型清队列需在 PJL 指令中携带作业密码。')
+                  : '可选；部分机型清队列需在 PJL 指令中携带作业密码，加密保存。'}>
+                <Input.Password autoComplete="new-password" placeholder="留空表示不设置/不改动" maxLength={128} />
+              </Form.Item>
+            </Col>
+            {editTarget?.has_pjl_password && (
+              <Col span={8}>
+                <Form.Item name="clear_pjl_password" label="清除已存密码" valuePropName="checked">
+                  <Checkbox>清除</Checkbox>
+                </Form.Item>
+              </Col>
+            )}
             <Col span={24}><Form.Item name="notes" label="备注"><Input.TextArea rows={2} /></Form.Item></Col>
           </Row>
         </Form>
+      </Modal>
+
+      <Modal title="设备打印队列" open={queueOpen} onCancel={() => setQueueOpen(false)}
+        footer={null} width={820} destroyOnHidden>
+        <Space style={{ marginBottom: 12 }}>
+          <Button icon={<ReloadOutlined />} loading={queueLoading}
+            onClick={() => queueTargetId && void loadQueue(queueTargetId)}>刷新</Button>
+          {queue?.endpoint && <span style={{ color: '#888', fontSize: 12 }}>
+            IPP 端点：{queue.endpoint}
+          </span>}
+        </Space>
+        {queue && !queue.supported && (
+          <Alert type="warning" showIcon message="无法读取设备队列"
+            description={queue.message} />
+        )}
+        {queue?.supported && (
+          <>
+            <Alert type="info" showIcon style={{ marginBottom: 12 }}
+              message={queue.message} description={`查询时间：${queue.queried_at}`} />
+            <Table
+              dataSource={queue.jobs}
+              rowKey={(r) => r.job_id ?? `${r.name}-${r.created_at}`}
+              size="small"
+              pagination={{ pageSize: 10, showTotal: (t) => `共 ${t} 个作业` }}
+              locale={{ emptyText: '当前没有待处理作业' }}
+              columns={[
+                { title: '作业 ID', dataIndex: 'job_id', width: 90, render: (v: number | null) => v ?? '-' },
+                { title: '名称', dataIndex: 'name', ellipsis: true },
+                {
+                  title: '状态', dataIndex: 'state', width: 110,
+                  render: (v: string, r) => <Tag color={r.state_code === 5 ? 'blue' : r.state_code === 3 ? 'orange' : 'default'}>{v}</Tag>,
+                },
+                { title: '已打印页', dataIndex: 'pages', width: 90, render: (v: number | null) => v ?? '-' },
+                { title: '大小(KB)', dataIndex: 'size_kb', width: 100, render: (v: number | null) => v ?? '-' },
+                { title: '提交用户', dataIndex: 'user', width: 110, render: (v: string | null) => v || '-' },
+                { title: '创建时间', dataIndex: 'created_at', width: 150, render: (v: string | null) => v || '-' },
+              ]}
+            />
+          </>
+        )}
+        {!queue && <div style={{ color: '#888', textAlign: 'center', padding: 24 }}>正在读取设备队列…</div>}
       </Modal>
 
       <Modal title="告警推送设置" open={settingOpen} okText="保存" cancelText="取消"

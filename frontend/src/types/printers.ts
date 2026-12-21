@@ -9,6 +9,8 @@ export interface Printer {
   site_id: number | null
   location: string | null
   admin_url: string | null
+  /** 是否已配置 PJL 作业密码（仅标志，密码明文/密文不回传） */
+  has_pjl_password: boolean
   snmp_community: string
   snmp_timeout: number
   print_port: number
@@ -24,6 +26,27 @@ export interface Printer {
   enabled: boolean
   created_at: string
   updated_at: string
+}
+
+export interface PrinterJob {
+  job_id: number | null
+  name: string
+  state: string
+  state_code: number | null
+  reasons: string | null
+  pages: number | null
+  size_kb: number | null
+  user: string | null
+  created_at: string | null
+}
+
+export interface PrinterQueue {
+  printer_id: number
+  supported: boolean
+  message: string
+  endpoint: string | null
+  jobs: PrinterJob[]
+  queried_at: string
 }
 
 export interface PrinterDashboard {

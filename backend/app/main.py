@@ -6,7 +6,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -46,6 +46,11 @@ FLOORPLANS_DIR.mkdir(parents=True, exist_ok=True)
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     enforce_production_guards()
+    # 网关密钥必须最早期就绪：后端通常先于 rdp-gateway 启动，若等到首次签发 token
+    # 才创建，网关会因 data/rdp_gateway.key 不存在而 ENOENT 退出。
+    from app.services.rdp_gateway_service import get_or_create_gateway_key
+
+    get_or_create_gateway_key()
     init_db()
     gen = get_db()
     db = next(gen)
@@ -118,47 +123,61 @@ def root_health() -> dict[str, str]:
 
 
 # 前端静态资源：显式挂载 /assets，根路径用 SPA fallback（不吞掉 API 路由）
-if DIST_DIR.exists() and (DIST_DIR / "index.html").exists():
-    assets_dir = DIST_DIR / "assets"
-    if assets_dir.exists():
-        class ImmutableAssets(StaticFiles):
-            """带 hash 的构建产物可长缓存；避免旧 index 引用已被替换的 chunk。"""
+# 注意：SPA fallback 必须无条件注册。原先以 dist 是否存在作为注册条件，发行版中若后端
+# 先于 dist 就绪启动（或 dist 被清理），根路径将没有任何路由匹配，FastAPI 直接返回裸
+# {"detail":"Not Found"}。现在改为运行时判断，缺失时给出可操作的提示页。
+assets_dir = DIST_DIR / "assets"
+if assets_dir.exists():
+    class ImmutableAssets(StaticFiles):
+        """带 hash 的构建产物可长缓存；避免旧 index 引用已被替换的 chunk。"""
 
-            async def get_response(self, path: str, scope):
-                try:
-                    response = await super().get_response(path, scope)
-                except StarletteHTTPException as exc:
-                    if exc.status_code == 404 and path.endswith(".js"):
-                        # 旧标签页仍引用已删除的异步 chunk 时，触发整页刷新拿最新入口，避免白屏
-                        reload_script = (
-                            "(function(){try{var k='netops_asset_reload_at',"
-                            "t=Number(sessionStorage.getItem(k)||0);"
-                            "if(Date.now()-t>5000){sessionStorage.setItem(k,String(Date.now()));"
-                            "location.reload();}}catch(e){}})();"
-                        )
-                        return Response(
-                            reload_script,
-                            media_type="application/javascript",
-                            headers={"Cache-Control": "no-store"},
-                        )
-                    raise
-                if response.status_code == 200:
-                    response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-                return response
+        async def get_response(self, path: str, scope):
+            try:
+                response = await super().get_response(path, scope)
+            except StarletteHTTPException as exc:
+                if exc.status_code == 404 and path.endswith(".js"):
+                    # 旧标签页仍引用已删除的异步 chunk 时，触发整页刷新拿最新入口，避免白屏
+                    reload_script = (
+                        "(function(){try{var k='netops_asset_reload_at',"
+                        "t=Number(sessionStorage.getItem(k)||0);"
+                        "if(Date.now()-t>5000){sessionStorage.setItem(k,String(Date.now()));"
+                        "location.reload();}}catch(e){}})();"
+                    )
+                    return Response(
+                        reload_script,
+                        media_type="application/javascript",
+                        headers={"Cache-Control": "no-store"},
+                    )
+                raise
+            if response.status_code == 200:
+                response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            return response
 
-        app.mount("/assets", ImmutableAssets(directory=str(assets_dir)), name="assets")
+    app.mount("/assets", ImmutableAssets(directory=str(assets_dir)), name="assets")
 
-    NO_CACHE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
+NO_CACHE_HEADERS = {"Cache-Control": "no-cache, no-store, must-revalidate"}
 
-    @app.get("/{full_path:path}", include_in_schema=False)
-    def spa_fallback(full_path: str):
-        # API / 图标 / 健康检查路径不应落到这里
-        if full_path.startswith(("api/", "icons/", "floorplans/", "health")):
-            return JSONResponse(status_code=404, content={"detail": "Not Found"})
-        target = DIST_DIR / full_path
-        if full_path and target.is_file() and DIST_DIR in target.resolve().parents:
-            if target.name == "index.html":
-                return FileResponse(target, headers=NO_CACHE_HEADERS)
-            return FileResponse(target)
-        # 入口 HTML 绝不缓存：重新构建后浏览器必须拿到新的 chunk 清单
-        return FileResponse(DIST_DIR / "index.html", headers=NO_CACHE_HEADERS)
+
+@app.get("/{full_path:path}", include_in_schema=False)
+def spa_fallback(full_path: str):
+    # API / 图标 / 健康检查路径不应落到这里
+    if full_path.startswith(("api/", "icons/", "floorplans/", "health")):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    index_file = DIST_DIR / "index.html"
+    if not index_file.is_file():
+        return HTMLResponse(
+            "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+            "<title>NetOps Studio</title></head><body style='font-family:sans-serif;padding:48px'>"
+            "<h2>前端资源尚未构建</h2>"
+            "<p>后端已正常运行，但未找到 <code>frontend/dist/index.html</code>。</p>"
+            "<p>请在项目根目录执行 <code>cd frontend && npm run build</code> "
+            "生成前端产物后刷新本页。</p></body></html>",
+            status_code=503,
+        )
+    target = DIST_DIR / full_path
+    if full_path and target.is_file() and DIST_DIR in target.resolve().parents:
+        if target.name == "index.html":
+            return FileResponse(target, headers=NO_CACHE_HEADERS)
+        return FileResponse(target)
+    # 入口 HTML 绝不缓存：重新构建后浏览器必须拿到新的 chunk 清单
+    return FileResponse(index_file, headers=NO_CACHE_HEADERS)

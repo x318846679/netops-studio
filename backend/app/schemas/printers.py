@@ -22,6 +22,7 @@ class PrinterBase(BaseModel):
     location: str | None = Field(default=None, max_length=256)
     admin_url: str | None = Field(default=None, max_length=256)
     admin_password: str | None = Field(default=None, max_length=256)
+    pjl_password: str | None = Field(default=None, max_length=128, description="PJL 作业密码，加密存储")
     snmp_community: str = Field(default="public", max_length=64)
     snmp_timeout: float = Field(default=2.0, ge=0.5, le=30)
     print_port: int = Field(default=9100, ge=1, le=65535)
@@ -62,6 +63,7 @@ class PrinterUpdate(BaseModel):
     location: str | None = Field(default=None, max_length=256)
     admin_url: str | None = Field(default=None, max_length=256)
     admin_password: str | None = Field(default=None, max_length=256)
+    pjl_password: str | None = Field(default=None, max_length=128, description="PJL 作业密码，留空不改，传空串清除")
     snmp_community: str | None = Field(default=None, max_length=64)
     snmp_timeout: float | None = Field(default=None, ge=0.5, le=30)
     print_port: int | None = Field(default=None, ge=1, le=65535)
@@ -93,6 +95,7 @@ class PrinterOut(_OrmModel):
     site_id: int | None
     location: str | None
     admin_url: str | None
+    has_pjl_password: bool = False
     snmp_community: str
     snmp_timeout: float
     print_port: int
@@ -440,3 +443,24 @@ class RemoteResultOut(BaseModel):
     ok: bool
     message: str
     detail: str | None = None
+
+
+class PrinterJobOut(BaseModel):
+    job_id: int | None = None
+    name: str
+    state: str
+    state_code: int | None = None
+    reasons: str | None = None
+    pages: int | None = None
+    size_kb: int | None = None
+    user: str | None = None
+    created_at: str | None = None
+
+
+class PrinterQueueOut(BaseModel):
+    printer_id: int
+    supported: bool
+    message: str
+    endpoint: str | None = None
+    jobs: list[PrinterJobOut] = Field(default_factory=list)
+    queried_at: str

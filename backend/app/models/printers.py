@@ -30,6 +30,11 @@ class Printer(Base, TimestampMixin):
     location: Mapped[str | None] = mapped_column(String(256), nullable=True, comment="楼层/工位")
     admin_url: Mapped[str | None] = mapped_column(String(256), nullable=True, comment="内置管理后台")
     admin_password: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # PJL 作业密码（加密存储）：部分打印机清队列需在 PJL 指令中携带作业密码。
+    # 数据库仅保存密文/nonce/密钥来源，明文不入库、不回传前端。
+    pjl_password_cipher: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    pjl_password_nonce: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    pjl_password_key_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
     snmp_community: Mapped[str] = mapped_column(String(64), default="public", nullable=False)
     snmp_timeout: Mapped[float] = mapped_column(Float, default=2.0, nullable=False)
     print_port: Mapped[int] = mapped_column(Integer, default=9100, nullable=False)
@@ -49,6 +54,11 @@ class Printer(Base, TimestampMixin):
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    @property
+    def has_pjl_password(self) -> bool:
+        """是否已配置 PJL 作业密码（只暴露标志，不暴露密文）。"""
+        return bool(self.pjl_password_cipher)
 
 
 class PrinterDriver(Base, TimestampMixin):

@@ -148,6 +148,11 @@ def _ensure_columns() -> None:
         "printer_alert_settings": {
             "require_confirmations": "INTEGER NOT NULL DEFAULT 2",
         },
+        "printers": {
+            "pjl_password_cipher": "VARCHAR(512)",
+            "pjl_password_nonce": "VARCHAR(128)",
+            "pjl_password_key_source": "VARCHAR(32)",
+        },
     }
     with engine.begin() as conn:
         for table, columns in required.items():

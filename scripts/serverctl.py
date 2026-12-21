@@ -34,6 +34,7 @@ GATEWAY_DIR = PROJECT_ROOT / "backend" / "rdp-gateway"
 GATEWAY_PID_FILE = DATA_DIR / "rdp-gateway.pid"
 GATEWAY_LOG_FILE = DATA_DIR / "logs" / "rdp-gateway.log"
 GATEWAY_PORT = int(os.environ.get("NETOPS_RDP_GATEWAY_PORT", "8789"))
+GATEWAY_KEY_FILE = DATA_DIR / "rdp_gateway.key"
 
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -119,6 +120,22 @@ def clear_pid(pid_file: Path = PID_FILE) -> None:
         pass
 
 
+def rotate_log(path: Path, backup_count: int = 2) -> None:
+    """启动前归档旧日志：log -> log.1 -> log.2，避免历史报错干扰本次排查。"""
+    try:
+        if not path.exists():
+            return
+        for i in range(backup_count, 0, -1):
+            src = path if i == 1 else Path(f"{path}.{i - 1}")
+            dst = Path(f"{path}.{i}")
+            if src.exists():
+                if dst.exists():
+                    dst.unlink()
+                src.replace(dst)
+    except OSError as exc:
+        print(f"[警告] 归档日志失败: {path} ({exc})")
+
+
 def find_node() -> str | None:
     """定位 Node.js 可执行文件。"""
     candidate = shutil.which("node")
@@ -179,8 +196,20 @@ def start_gateway() -> bool:
     if not server_js.exists():
         print(f"[警告] 未找到网关入口 {server_js}，跳过启动")
         return False
+    # 后端 lifespan 会在启动时生成共享密钥；此处兜底校验，缺失则先主动生成，
+    # 避免网关因 ENOENT 退出（仅在后端尚未就绪时才会走到）。
+    if not GATEWAY_KEY_FILE.exists():
+        print("[提示] 网关密钥尚未生成，等待后端初始化…")
+        for _ in range(20):
+            if GATEWAY_KEY_FILE.exists():
+                break
+            time.sleep(0.25)
+        if not GATEWAY_KEY_FILE.exists():
+            print(f"[警告] 网关密钥 {GATEWAY_KEY_FILE} 仍不存在，跳过网关启动（H5 远程桌面不可用）")
+            return False
     env = os.environ.copy()
     env.setdefault("RDP_GATEWAY_PORT", str(GATEWAY_PORT))
+    rotate_log(GATEWAY_LOG_FILE)
     log_handle = GATEWAY_LOG_FILE.open("ab")
     if sys.platform == "win32":
         kwargs = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -309,6 +338,7 @@ def start(foreground: bool = False) -> None:
         return
 
     # 后台启动：Windows 用 pythonw 隐藏窗口；Linux 用 start_new_session
+    rotate_log(LOG_FILE)
     log_handle = LOG_FILE.open("ab")
     if sys.platform == "win32":
         pythonw = python.with_name("pythonw.exe")
