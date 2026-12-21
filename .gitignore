@@ -1,0 +1,118 @@
+# ============================================================
+# NetOps Studio · 版本控制排除规则
+# 原则：源码、配置模板、图标资源入库；运行时数据、密钥、日志、备份一律不入库。
+# ============================================================
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+sdist/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# 虚拟环境
+.venv/
+venv/
+ENV/
+env/
+backend/.venv/
+
+# ---------- Node / 前端 ----------
+node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---------- 环境变量与本地配置（可能含密钥，禁止提交） ----------
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# settings.yaml 是本机实际配置，可能含真实 Webhook / 密钥；只提交示例模板
+config/settings.yaml
+config/settings.*.yaml
+!config/settings.example.yaml
+!config/settings.*.example.yaml
+
+# ---------- 密钥与凭据 ----------
+*.key
+*.pem
+*.pfx
+*.p12
+*.dpapi
+*.corrupt-*
+data/ai_config.json
+data/ai_config.key
+data/rdp_gateway.key
+data/credentials/*
+!data/credentials/.gitkeep
+
+# ---------- 数据库（含 WAL/SHM 旁路文件） ----------
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-shm
+*.sqlite-wal
+
+# ---------- 备份 ----------
+data/backups/*
+!data/backups/.gitkeep
+*.bak
+*.backup
+*.dump
+
+# ---------- 运行时上传的打印机驱动（体积大且属于用户数据） ----------
+resources/printers/drivers/*
+!resources/printers/drivers/.gitkeep
+
+# ---------- 临时日志与 PID ----------
+*.log
+*.log.*
+data/logs/*
+!data/logs/.gitkeep
+*.pid
+*.pid.lock
+
+# ---------- 临时文件 / 工具缓存 / 编辑器 ----------
+.tmp/
+tmp/
+temp/
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+.poc/
+.aider*
+.idea/
+.vscode/

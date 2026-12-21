@@ -1,0 +1,78 @@
+# NetOps Studio 安全基线模板（随仓库提交，禁止填写任何真实密钥）
+# 使用时复制为 config/settings.yaml（本机）或 config/settings.{env}.yaml（环境专属）。
+# 环境由 NETOPS_ENV=development|test|production 选择，加载顺序：
+#   本文件 → settings.yaml → settings.{env}.yaml → NETOPS_* 环境变量
+
+app:
+  name: NetOps Studio
+  version: 1.0.0
+  debug: false
+
+server:
+  host: 127.0.0.1
+  port: 8700
+
+database:
+  # 相对于项目根目录；可用 NETOPS_DB_PATH 覆盖。数据库文件禁止入库。
+  path: data/netops.db
+  echo: false
+
+security:
+  # 占位值。生产必须设置 NETOPS_SECRET_KEY（至少 32 字符）。
+  secret_key: please-generate-a-random-32-byte-secret-key
+  token_expire_minutes: 120
+  algorithm: HS256
+  # SSH 凭据主密钥文件；Windows 下实际写入同名 .dpapi 文件，受 DPAPI 保护。
+  credential_key_path: data/credentials/master.key
+
+logging:
+  level: INFO
+  dir: data/logs
+
+cors:
+  allow_origins:
+    - http://localhost:5173
+    - http://127.0.0.1:5173
+
+ai:
+  # API Key 永远不写入任何 YAML：页面配置（本地加密）或 NETOPS_AI_API_KEY。
+  enabled: false
+  base_url: https://api.openai.com/v1
+  model: gpt-4o-mini
+  temperature: 0.2
+  max_tokens: 1200
+  timeout_seconds: 60
+  config_path: data/ai_config.json
+
+tasks:
+  business_start_hour: 9
+  business_end_hour: 18
+  sla_response_warning_ratio: 0.5
+  sla_resolution_warning_ratio: 0.25
+  max_subtask_depth: 1
+  require_blocked_reason: true
+
+inventory:
+  seed_demo_data: false
+
+wecom:
+  # Webhook / CorpSecret 属于敏感信息，请用 NETOPS_WECOM_SHEET_WEBHOOK /
+  # NETOPS_WECOM_CORP_SECRET 等环境变量提供，模板中保持为空。
+  enabled: false
+  sheet_webhook: ""
+  text_field: f04Gwj
+  urgency_field: ftk5Tx
+  status_field: ftQMc5
+  start_field: ffFwIh
+  end_field: fWAhNr
+  assignee_field: fn8TJd
+  minutes_field: fO2vNx
+  merge_group_field: fsMsqP
+  related_field: fWKsGz
+  timeout_seconds: 15
+  auto_sync_enabled: false
+  auto_sync_interval_minutes: 10
+  corp_id: ""
+  corp_secret: ""
+  doc_id: ""
+  sheet_id: ""

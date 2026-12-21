@@ -1,0 +1,24 @@
+# 测试环境覆盖模板 → 复制为 config/settings.test.yaml
+# 自动化测试通过 backend/tests/conftest.py 注入临时库与测试密钥，
+# 本模板用于手工启动一个隔离的测试实例。
+
+app:
+  debug: false
+
+server:
+  host: 127.0.0.1
+  port: 8701
+
+database:
+  path: data/netops_test.db
+  echo: false
+
+logging:
+  level: WARNING
+
+ai:
+  enabled: false
+
+wecom:
+  enabled: false
+  auto_sync_enabled: false

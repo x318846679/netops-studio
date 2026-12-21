@@ -1,0 +1,18 @@
+{
+  "name": "rdp-gateway",
+  "version": "1.0.0",
+  "description": "NetOps Studio 纯 Node H5 RDP 网关",
+  "main": "server.js",
+  "scripts": {
+    "test": "node --test pure-node-guacd.test.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@electerm/rdpjs": "^1.0.0",
+    "guacamole-lite": "^1.2.0",
+    "ws": "^8.23.2"
+  }
+}

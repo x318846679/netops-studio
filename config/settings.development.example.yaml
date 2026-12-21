@@ -1,0 +1,21 @@
+# 开发环境覆盖模板 → 复制为 config/settings.development.yaml
+# 本文件只写差异项，其余继承 settings.example.yaml 与 settings.yaml。
+# 密钥仍通过 NETOPS_* 环境变量提供，不要写入此文件。
+
+app:
+  debug: true
+
+server:
+  host: 127.0.0.1
+  port: 8700
+
+database:
+  # 与生产库隔离，避免调试时污染生产数据
+  path: data/netops_dev.db
+  echo: false
+
+logging:
+  level: DEBUG
+
+ai:
+  enabled: false

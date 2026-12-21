@@ -1,0 +1,31 @@
+# 生产环境覆盖模板 → 复制为 config/settings.production.yaml
+# 启动前必须提供（否则拒绝启动）：
+#   NETOPS_ENV=production
+#   NETOPS_SECRET_KEY=<至少 32 字符随机密钥>
+#   NETOPS_CORS_ALLOW_ORIGINS 或在本文件显式配置 cors.allow_origins
+# 数据库、AI Key、企微 Webhook、凭据主密钥均通过环境变量或本地文件提供，禁止入库。
+
+app:
+  debug: false
+
+server:
+  host: 0.0.0.0
+  port: 8700
+
+database:
+  path: data/netops.db
+  echo: false
+
+logging:
+  level: INFO
+
+cors:
+  allow_origins:
+    - https://netops.example.com
+
+ai:
+  enabled: false
+
+wecom:
+  enabled: false
+  auto_sync_enabled: false

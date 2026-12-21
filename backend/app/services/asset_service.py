@@ -1,0 +1,471 @@
+"""图标与设备资产业务逻辑。"""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from fastapi import UploadFile
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, selectinload
+
+from app.core.config import PROJECT_ROOT
+from app.core.errors import ConflictError, NotFoundError
+from app.models.assets import (
+    Device,
+    DeviceCredential,
+    DeviceInterface,
+    DeviceModel,
+    DeviceSession,
+    IconRegistry,
+    Rack,
+    RackInstallation,
+    Room,
+    Site,
+)
+from app.models.network import (
+    DeviceConfigBackup,
+    IpAddress,
+    IpPrefix,
+    Link,
+    LinkEndpoint,
+    Topology,
+    TopologyNode,
+)
+from app.schemas.assets import (
+    DeviceCreate,
+    DeviceDeleteCheck,
+    DeviceUpdate,
+    InterfaceCreate,
+    InterfaceUpdate,
+    SiteDeleteCheck,
+)
+from app.services import interface_service
+
+
+# ---------- 图标 ----------
+
+def list_icons(db: Session, category: str | None = None) -> list[IconRegistry]:
+    query = select(IconRegistry).where(IconRegistry.enabled.is_(True))
+    if category:
+        query = query.where(IconRegistry.category == category)
+    return list(db.scalars(query.order_by(IconRegistry.category, IconRegistry.icon_id)))
+
+
+def import_icons_from_registry(db: Session) -> dict[str, int]:
+    """从 resources/icons/icon_registry.json 导入图标注册表。"""
+    registry_path = PROJECT_ROOT / "resources" / "icons" / "icon_registry.json"
+    if not registry_path.exists():
+        return {"created": 0, "updated": 0, "skipped": 0, "total": 0}
+
+    data = json.loads(registry_path.read_text(encoding="utf-8"))
+    created = updated = skipped = 0
+    for item in data.get("icons", []):
+        existing = db.scalar(select(IconRegistry).where(IconRegistry.icon_id == item["icon_id"]))
+        if existing:
+            existing.original_name = item.get("original_name", existing.original_name)
+            existing.name_zh = item.get("name_zh")
+            existing.category = item.get("category", existing.category)
+            existing.file_path = item["file_path"]
+            existing.default_width = item.get("default_width", 48)
+            existing.default_height = item.get("default_height", 48)
+            existing.device_type = item.get("device_type")
+            existing.source = item.get("fmt", existing.source)
+            updated += 1
+            continue
+        icon = IconRegistry(
+            icon_id=item["icon_id"],
+            original_name=item.get("original_name", item["icon_id"]),
+            name_zh=item.get("name_zh"),
+            category=item.get("category", "other"),
+            file_path=item["file_path"],
+            default_width=item.get("default_width", 48),
+            default_height=item.get("default_height", 48),
+            device_type=item.get("device_type"),
+            enabled=True,
+            source=item.get("fmt", "svg"),
+        )
+        db.add(icon)
+        created += 1
+    db.flush()
+    # 唯一性兜底
+    total = db.scalar(select(func.count()).select_from(IconRegistry)) or 0
+    return {"created": created, "updated": updated, "skipped": skipped, "total": total}
+
+
+def upload_icon(db: Session, upload: UploadFile, category: str, name_zh: str | None) -> IconRegistry:
+    allowed = {".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp"}
+    suffix = Path(upload.filename or "").suffix.lower()
+    if suffix not in allowed:
+        raise ConflictError(f"不支持的图标格式：{suffix}")
+    category_dir = PROJECT_ROOT / "resources" / "icons" / category
+    category_dir.mkdir(parents=True, exist_ok=True)
+    icon_id = f"custom_{category}_{upload.filename}"
+    target = category_dir / icon_id
+    content = upload.file.read()
+    target.write_bytes(content)
+    icon = IconRegistry(
+        icon_id=icon_id,
+        original_name=upload.filename or icon_id,
+        name_zh=name_zh,
+        category=category,
+        file_path=f"{category}/{icon_id}",
+        default_width=48,
+        default_height=48,
+        device_type=None,
+        enabled=True,
+        source="upload",
+    )
+    db.add(icon)
+    db.flush()
+    return icon
+
+
+# ---------- 站点与型号 ----------
+
+def list_sites(db: Session) -> list[Site]:
+    return list(db.scalars(select(Site).order_by(Site.id)))
+
+
+def get_site(db: Session, site_id: int) -> Site:
+    site = db.get(Site, site_id)
+    if site is None:
+        raise NotFoundError(f"站点不存在：{site_id}")
+    return site
+
+
+def create_site(db: Session, name: str, code: str | None, description: str | None) -> Site:
+    exists = db.scalar(select(Site).where(Site.name == name))
+    if exists:
+        raise ConflictError(f"站点名称已存在：{name}")
+    if code:
+        code_exists = db.scalar(select(Site).where(Site.code == code))
+        if code_exists:
+            raise ConflictError(f"站点编码已存在：{code}")
+    site = Site(name=name, code=code, description=description)
+    db.add(site)
+    db.flush()
+    return site
+
+
+def update_site(db: Session, site_id: int, payload) -> Site:
+    """更新站点基本信息；名称与编码需保持唯一。"""
+    site = get_site(db, site_id)
+    data = payload.model_dump(exclude_unset=True)
+
+    name = data.get("name")
+    if name and name != site.name:
+        dup = db.scalar(select(Site).where(Site.name == name, Site.id != site_id))
+        if dup:
+            raise ConflictError(f"站点名称已存在：{name}")
+        site.name = name
+
+    if "code" in data:
+        code = data["code"]
+        if code:
+            dup = db.scalar(select(Site).where(Site.code == code, Site.id != site_id))
+            if dup:
+                raise ConflictError(f"站点编码已存在：{code}")
+        site.code = code
+
+    if "description" in data:
+        site.description = data["description"]
+
+    db.flush()
+    return site
+
+
+def site_stats(db: Session, site_id: int) -> dict[str, int]:
+    """统计站点下挂的设备、机房、机柜、网段、链路与拓扑数量。"""
+    room_ids = list(db.scalars(select(Room.id).where(Room.site_id == site_id)))
+    rack_count = 0
+    if room_ids:
+        rack_count = db.scalar(
+            select(func.count()).select_from(Rack).where(Rack.room_id.in_(room_ids))
+        ) or 0
+    return {
+        "device_count": db.scalar(
+            select(func.count()).select_from(Device).where(Device.site_id == site_id)
+        ) or 0,
+        "room_count": len(room_ids),
+        "rack_count": rack_count,
+        "ip_prefix_count": db.scalar(
+            select(func.count()).select_from(IpPrefix).where(IpPrefix.site_id == site_id)
+        ) or 0,
+        "link_count": db.scalar(
+            select(func.count()).select_from(Link).where(Link.site_id == site_id)
+        ) or 0,
+        "topology_count": db.scalar(
+            select(func.count()).select_from(Topology).where(Topology.site_id == site_id)
+        ) or 0,
+    }
+
+
+def delete_site_check(db: Session, site_id: int) -> SiteDeleteCheck:
+    """删除前检查：机房与设备为 RESTRICT 关联，存在则不允许删除。"""
+    get_site(db, site_id)
+    reasons: list[str] = []
+    device_count = db.scalar(
+        select(func.count()).select_from(Device).where(Device.site_id == site_id)
+    ) or 0
+    if device_count:
+        reasons.append(f"存在 {device_count} 台归属该站点的设备")
+    room_count = db.scalar(
+        select(func.count()).select_from(Room).where(Room.site_id == site_id)
+    ) or 0
+    if room_count:
+        reasons.append(f"存在 {room_count} 个归属该站点的机房")
+    return SiteDeleteCheck(can_delete=not reasons, reasons=reasons)
+
+
+def delete_site(db: Session, site_id: int) -> None:
+    check = delete_site_check(db, site_id)
+    if not check.can_delete:
+        raise ConflictError("站点存在关联对象，无法删除：" + "；".join(check.reasons))
+    site = get_site(db, site_id)
+    db.delete(site)
+    db.flush()
+
+
+def list_device_models(db: Session) -> list[DeviceModel]:
+    return list(db.scalars(select(DeviceModel).order_by(DeviceModel.id)))
+
+
+def create_device_model(
+    db: Session,
+    vendor: str,
+    model: str,
+    device_type: str,
+    cli_type: str,
+    default_icon_id: int | None,
+) -> DeviceModel:
+    exists = db.scalar(
+        select(DeviceModel).where(DeviceModel.vendor == vendor, DeviceModel.model == model)
+    )
+    if exists:
+        raise ConflictError(f"设备型号已存在：{vendor} {model}")
+    dm = DeviceModel(
+        vendor=vendor,
+        model=model,
+        device_type=device_type,
+        cli_type=cli_type,
+        default_icon_id=default_icon_id,
+    )
+    db.add(dm)
+    db.flush()
+    return dm
+
+
+# ---------- 设备 ----------
+
+def to_device_out(db: Session, device: Device):
+    """组装设备详情输出（含接口与图标）。"""
+    from app.schemas.assets import DeviceOut, IconOut
+
+    icon = None
+    if device.icon_id:
+        icon_row = db.get(IconRegistry, device.icon_id)
+        if icon_row:
+            icon = IconOut.model_validate(icon_row)
+    data = DeviceOut.model_validate(device)
+    data.icon = icon
+    return data
+
+
+def _load_device(db: Session, device_id: int) -> Device:
+    device = db.scalar(
+        select(Device)
+        .options(selectinload(Device.interfaces))
+        .where(Device.id == device_id)
+    )
+    if device is None:
+        raise NotFoundError(f"设备不存在：{device_id}")
+    return device
+
+
+def get_device(db: Session, device_id: int) -> Device:
+    return _load_device(db, device_id)
+
+
+def list_devices(
+    db: Session, *, page: int, page_size: int, keyword: str | None, device_type: str | None, status: str | None
+) -> tuple[int, list[Device]]:
+    query = select(Device).options(selectinload(Device.interfaces))
+    count_query = select(func.count()).select_from(Device)
+    if keyword:
+        like = f"%{keyword}%"
+        cond = Device.name.like(like) | Device.management_ip.like(like) | Device.serial_number.like(like)
+        query = query.where(cond)
+        count_query = count_query.where(cond)
+    if device_type:
+        query = query.where(Device.device_type == device_type)
+        count_query = count_query.where(Device.device_type == device_type)
+    if status:
+        query = query.where(Device.status == status)
+        count_query = count_query.where(Device.status == status)
+    total = db.scalar(count_query) or 0
+    devices = list(
+        db.scalars(
+            query.order_by(Device.id.desc()).offset((page - 1) * page_size).limit(page_size)
+        )
+    )
+    return total, devices
+
+
+def create_device(db: Session, payload: DeviceCreate) -> Device:
+    if payload.asset_no:
+        exists = db.scalar(select(Device).where(Device.asset_no == payload.asset_no))
+        if exists:
+            raise ConflictError(f"资产编号已存在：{payload.asset_no}")
+
+    data: dict[str, Any] = payload.model_dump(exclude={"interfaces"})
+    device = Device(**data)
+    db.add(device)
+    db.flush()
+    for iface in payload.interfaces:
+        db.add(DeviceInterface(device_id=device.id, **iface.model_dump()))
+    db.flush()
+    return _load_device(db, device.id)
+
+
+def launch_rdp(db: Session, device_id: int) -> dict[str, str]:
+    """在服务端本机拉起 Windows 远程桌面（mstsc）直连设备。
+
+    本系统为服务端与浏览器同机部署：点击「RDP 直连」即在当前电脑弹出远程
+    桌面窗口，无需下载 .rdp 文件。需要浏览器内渲染时请改用「网页内 RDP（H5）」，
+    该入口走纯 Node H5 网关；本函数保留为本机直连的快捷方案。
+    """
+    device = _load_device(db, device_id)
+    host = (device.management_ip or "").strip()
+    if not host:
+        raise ConflictError("设备未配置管理 IP，无法发起远程桌面")
+    if sys.platform != "win32":
+        raise ConflictError("仅在 Windows 服务端支持直接拉起远程桌面，请改用下载 .rdp 文件")
+    port = device.rdp_port or 3389
+    try:
+        subprocess.Popen(
+            ["mstsc", f"/v:{host}:{port}"],
+            shell=False,
+            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            close_fds=True,
+        )
+    except OSError as exc:
+        raise ConflictError(f"启动远程桌面失败：{exc}") from exc
+    username_hint = f"（用户名 {device.rdp_username}）" if device.rdp_username else ""
+    return {
+        "message": f"已发起远程桌面：{host}:{port}{username_hint}",
+        "target": f"{host}:{port}",
+    }
+
+
+def update_device(db: Session, device_id: int, payload: DeviceUpdate) -> Device:
+    device = _load_device(db, device_id)
+    changes = payload.model_dump(exclude_unset=True)
+    for key, value in changes.items():
+        setattr(device, key, value)
+    db.flush()
+    return _load_device(db, device_id)
+
+
+def delete_device_check(db: Session, device_id: int) -> DeviceDeleteCheck:
+    device = db.scalar(select(Device).where(Device.id == device_id))
+    if device is None:
+        raise NotFoundError(f"设备不存在：{device_id}")
+    reasons: list[str] = []
+    link_count = db.scalar(
+        select(func.count()).select_from(LinkEndpoint).where(LinkEndpoint.device_id == device_id)
+    )
+    if link_count:
+        reasons.append(f"被 {link_count} 条链路端点引用")
+    node_count = db.scalar(
+        select(func.count()).select_from(TopologyNode).where(TopologyNode.device_id == device_id)
+    )
+    if node_count:
+        reasons.append(f"被 {node_count} 个拓扑节点引用")
+    rack_count = db.scalar(
+        select(func.count()).select_from(RackInstallation).where(RackInstallation.device_id == device_id)
+    )
+    if rack_count:
+        reasons.append(f"被 {rack_count} 条机柜安装记录引用")
+    ip_count = db.scalar(
+        select(func.count()).select_from(IpAddress).where(IpAddress.device_id == device_id)
+    )
+    if ip_count:
+        reasons.append(f"被 {ip_count} 个 IP 地址引用")
+    credential_count = db.scalar(
+        select(func.count()).select_from(DeviceCredential).where(DeviceCredential.device_id == device_id)
+    ) or 0
+    if credential_count:
+        reasons.append(f"存在 {credential_count} 个 SSH 凭据")
+    session_count = db.scalar(
+        select(func.count()).select_from(DeviceSession).where(DeviceSession.device_id == device_id)
+    ) or 0
+    if session_count:
+        reasons.append(f"存在 {session_count} 条远程会话记录")
+    backup_count = db.scalar(
+        select(func.count()).select_from(DeviceConfigBackup).where(DeviceConfigBackup.device_id == device_id)
+    ) or 0
+    if backup_count:
+        reasons.append(f"存在 {backup_count} 份配置备份")
+    return DeviceDeleteCheck(can_delete=not reasons, reasons=reasons)
+
+
+def delete_device(db: Session, device_id: int) -> None:
+    check = delete_device_check(db, device_id)
+    if not check.can_delete:
+        raise ConflictError("设备存在关联关系，无法删除：" + "；".join(check.reasons))
+    device = _load_device(db, device_id)
+    db.delete(device)
+    db.flush()
+
+
+# ---------- 接口 ----------
+
+def add_interface(db: Session, device_id: int, payload: InterfaceCreate) -> DeviceInterface:
+    _load_device(db, device_id)
+    exists = db.scalar(
+        select(DeviceInterface).where(
+            DeviceInterface.device_id == device_id, DeviceInterface.name == payload.name
+        )
+    )
+    if exists:
+        raise ConflictError(f"接口名称已存在：{payload.name}")
+    iface = DeviceInterface(device_id=device_id, source="manual", **payload.model_dump())
+    db.add(iface)
+    db.flush()
+    return iface
+
+
+def update_interface(db: Session, device_id: int, iface_id: int, payload: InterfaceUpdate) -> DeviceInterface:
+    iface = db.scalar(
+        select(DeviceInterface).where(
+            DeviceInterface.id == iface_id, DeviceInterface.device_id == device_id
+        )
+    )
+    if iface is None:
+        raise NotFoundError("接口不存在")
+    updates = payload.model_dump(exclude_unset=True)
+    changed_fields: list[str] = []
+    for key, value in updates.items():
+        if getattr(iface, key, None) != value:
+            changed_fields.append(key)
+        setattr(iface, key, value)
+    # 人工显式改过的字段记入锁定清单，后续「从配置同步」时不会被配置文本覆盖
+    if changed_fields:
+        interface_service.mark_manual_fields(iface, changed_fields)
+    db.flush()
+    return iface
+
+
+def delete_interface(db: Session, device_id: int, iface_id: int) -> None:
+    iface = db.scalar(
+        select(DeviceInterface).where(
+            DeviceInterface.id == iface_id, DeviceInterface.device_id == device_id
+        )
+    )
+    if iface is None:
+        raise NotFoundError("接口不存在")
+    db.delete(iface)
+    db.flush()
