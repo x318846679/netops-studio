@@ -1,10 +1,19 @@
 """网络拓扑相关 Pydantic 模型。"""
 from __future__ import annotations
 
+import json
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class TopologyIntro(BaseModel):
+    """演示拓扑的专业介绍：原理、应用场景与设计要点。"""
+
+    principle: str = ""
+    scenarios: list[str] = Field(default_factory=list)
+    key_points: list[str] = Field(default_factory=list)
 
 
 class TopologyOut(BaseModel):
@@ -20,6 +29,18 @@ class TopologyOut(BaseModel):
     updated_at: datetime
     node_count: int = 0
     edge_count: int = 0
+    design_intro: TopologyIntro | None = None
+
+    @field_validator("design_intro", mode="before")
+    @classmethod
+    def _parse_design_intro(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                return None
+            return parsed if isinstance(parsed, dict) else None
+        return value
 
 
 class TopologyCreate(BaseModel):
@@ -34,6 +55,7 @@ class TopologyUpdate(BaseModel):
     category: str | None = None
     description: str | None = None
     site_id: int | None = None
+    design_intro: TopologyIntro | None = None
 
 
 class NodeOut(BaseModel):
@@ -59,6 +81,7 @@ class NodeOut(BaseModel):
     width: float | None = None
     height: float | None = None
     notes: str | None
+    config_note: str | None = None
     icon_path: str | None = None
     device_name: str | None = None
     printer_name: str | None = None
@@ -80,7 +103,7 @@ class NodeCreate(BaseModel):
     status: str | None = None
     connection_type: str | None = None
     is_group: bool = False
-    # device=真实设备；printer=打印机；point=终端点位（仅展示）；group=分组/区域
+    # device=真实设备或示意设备；printer=打印机；point=终端点位（仅展示）；group=分组/区域
     node_type: str = "device"
     layer: int = 0
     zone: str | None = None
@@ -89,6 +112,7 @@ class NodeCreate(BaseModel):
     width: float | None = None
     height: float | None = None
     notes: str | None = None
+    config_note: str | None = None
 
     @model_validator(mode="after")
     def check_group_or_device(self):
@@ -98,8 +122,10 @@ class NodeCreate(BaseModel):
             raise ValueError("节点类型仅支持 device、printer 或 point")
         if self.device_id is not None and self.printer_id is not None:
             raise ValueError("节点不能同时关联设备和打印机")
-        if not self.is_group and self.node_type == "device" and self.device_id is None:
-            raise ValueError("设备节点必须关联真实设备 ID")
+        if not self.is_group and self.node_type == "device":
+            # 允许不关联真实资产（示意设备，用于纯绘图），但必须有名称
+            if self.device_id is None and not (self.name or "").strip():
+                raise ValueError("设备节点需关联真实设备 ID，或填写设备名称以创建示意设备")
         if not self.is_group and self.node_type == "printer" and self.printer_id is None:
             raise ValueError("打印机节点必须关联打印机 ID")
         if self.node_type == "point" and (self.device_id is not None or self.printer_id is not None):
@@ -122,6 +148,7 @@ class NodeUpdate(BaseModel):
     device_type: str | None = None
     device_ip: str | None = None
     notes: str | None = None
+    config_note: str | None = None
 
 
 class EdgeOut(BaseModel):
@@ -134,6 +161,7 @@ class EdgeOut(BaseModel):
     link_id: int | None
     is_decorative: bool
     line_style: str = "straight"
+    link_role: str = "auto"
     notes: str | None
     link_name: str | None = None
     link_type: str | None = None
@@ -151,6 +179,7 @@ class EdgeCreate(BaseModel):
     link_id: int | None = None
     is_decorative: bool = False
     line_style: Literal["straight", "orthogonal"] = "straight"
+    link_role: Literal["auto", "physical", "logical", "backup"] = "auto"
     notes: str | None = None
 
     @model_validator(mode="after")
@@ -166,6 +195,7 @@ class EdgeUpdate(BaseModel):
     link_id: int | None = None
     is_decorative: bool | None = None
     line_style: Literal["straight", "orthogonal"] | None = None
+    link_role: Literal["auto", "physical", "logical", "backup"] | None = None
     notes: str | None = None
 
 
@@ -185,6 +215,7 @@ class TopologySnapshot(BaseModel):
     category: str
     description: str | None = None
     site_id: int | None = None
+    design_intro: TopologyIntro | None = None
     nodes: list[NodeSnapshot] = Field(default_factory=list)
     edges: list[EdgeSnapshot] = Field(default_factory=list)
 
@@ -203,3 +234,44 @@ class VersionOut(BaseModel):
 class SaveResult(BaseModel):
     version: int
     message: str
+
+
+class TopologyGenerateIn(BaseModel):
+    """AI 生成演示拓扑请求。"""
+
+    description: str = Field(min_length=2, max_length=2000)
+    apply: bool = True
+    replace: bool = True
+
+
+class GeneratedNodeOut(BaseModel):
+    key: str
+    name: str
+    device_type: str | None = None
+    device_ip: str | None = None
+    layer: int = 0
+    zone: str | None = None
+    pos_x: float = 0.0
+    pos_y: float = 0.0
+    status: str | None = None
+    config_note: str | None = None
+
+
+class GeneratedEdgeOut(BaseModel):
+    source: str
+    target: str
+    label: str | None = None
+    line_style: Literal["straight", "orthogonal"] = "straight"
+    link_role: Literal["auto", "physical", "logical", "backup"] = "physical"
+
+
+class TopologyGenerateOut(BaseModel):
+    source: Literal["ai", "rule"]
+    model: str | None = None
+    summary: str
+    nodes: list[GeneratedNodeOut] = Field(default_factory=list)
+    edges: list[GeneratedEdgeOut] = Field(default_factory=list)
+    intro: TopologyIntro | None = None
+    applied: bool = False
+    created_nodes: int = 0
+    created_edges: int = 0

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -29,6 +29,27 @@ class IconImportResult(BaseModel):
     updated: int
     skipped: int
     total: int
+
+
+class IconUpdate(BaseModel):
+    """更新图标属性（转移分类、修改中文名/设备类型/启用状态）。"""
+
+    category: str | None = Field(default=None, min_length=1, max_length=64)
+    name_zh: str | None = Field(default=None, max_length=128)
+    device_type: str | None = Field(default=None, max_length=64)
+    enabled: bool | None = None
+
+
+class IconMoveRequest(BaseModel):
+    """批量把图标转移到指定分类。"""
+
+    icon_ids: list[int] = Field(min_length=1)
+    category: str = Field(min_length=1, max_length=64)
+
+
+class IconMoveResult(BaseModel):
+    updated: int
+    category: str
 
 
 class SiteOut(BaseModel):
@@ -322,10 +343,15 @@ class ImportPreview(BaseModel):
 
 
 class RdpSessionCreate(BaseModel):
-    """发起网页内 RDP（H5）会话的请求参数。"""
+    """发起网页内图形会话（RDP / VNC，H5）的请求参数。"""
 
-    username: str = Field(min_length=1, max_length=64)
-    #: 留空时使用后端已加密保存的 RDP 密码
+    protocol: Literal["rdp", "vnc"] = "rdp"
+    #: 指定远程运维模块中的凭据 ID；留空时按 username/password 或已保存凭据解析
+    credential_id: int | None = None
+    #: 连接端口（VNC 可为 5900/5901 等；留空时用凭据端口或协议默认端口）
+    port: int | None = Field(default=None, ge=1, le=65535)
+    username: str | None = Field(default=None, max_length=64)
+    #: 留空时使用后端已加密保存的密码
     password: str | None = Field(default=None, max_length=128)
     #: 本次提供了密码时，是否加密永久保存（默认保存）
     save_credentials: bool = True
@@ -335,17 +361,19 @@ class RdpSessionCreate(BaseModel):
 
 
 class RdpCredentialOut(BaseModel):
-    """设备已保存的 RDP 账号信息（不含密码明文）。"""
+    """设备已保存的图形会话账号信息（不含密码明文）。"""
 
     credential_id: int | None = None
     username: str | None = None
+    port: int | None = None
     has_password: bool = False
     updated_at: datetime | None = None
 
 
 class RdpSessionOut(BaseModel):
-    """H5 RDP 会话信息：加密 token 与网关 WebSocket 地址。"""
+    """H5 图形会话信息：加密 token 与网关 WebSocket 地址。"""
 
     token: str
     ws_url: str
     target: str
+    protocol: str = "rdp"

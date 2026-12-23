@@ -457,10 +457,20 @@ class PrinterJobOut(BaseModel):
     created_at: str | None = None
 
 
+class PrinterStateOut(BaseModel):
+    printer_name: str = ""
+    printer_state: int | None = None
+    printer_state_text: str | None = None
+    queued_count: int | None = None
+    accepting_jobs: bool | None = None
+    warnings: str = ""
+
+
 class PrinterQueueOut(BaseModel):
     printer_id: int
     supported: bool
     message: str
     endpoint: str | None = None
     jobs: list[PrinterJobOut] = Field(default_factory=list)
+    printer: PrinterStateOut = Field(default_factory=PrinterStateOut)
     queried_at: str

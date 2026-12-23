@@ -71,7 +71,13 @@ def create_topology(db: Session, payload: TopologyCreate) -> Topology:
 
 def update_topology(db: Session, topo_id: int, payload: TopologyUpdate) -> Topology:
     topo = _get_topology(db, topo_id)
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    data = payload.model_dump(exclude_unset=True)
+    if "design_intro" in data:
+        intro = data["design_intro"]
+        data["design_intro"] = (
+            json.dumps(intro, ensure_ascii=False) if intro is not None else None
+        )
+    for key, value in data.items():
         setattr(topo, key, value)
     db.flush()
     return topo
@@ -145,7 +151,7 @@ def node_interfaces(db: Session, topo_id: int, node_id: int):
     if node is None:
         raise NotFoundError("拓扑节点不存在")
     if not node.device_id:
-        raise ConflictError("该节点未关联真实设备（分组/区域、打印机或终端点位），没有设备接口")
+        raise ConflictError("该节点未关联真实设备（示意设备、分组/区域、打印机或终端点位），没有设备接口")
     rows, summary = interface_service.list_interfaces_out(db, node.device_id)
     return rows, summary
 
@@ -399,12 +405,19 @@ def build_snapshot(db: Session, topo_id: int) -> TopologySnapshot:
     edges = db.scalars(
         select(TopologyEdge).where(TopologyEdge.topology_id == topo_id).order_by(TopologyEdge.id)
     )
-    from app.schemas.topology import EdgeSnapshot, NodeSnapshot
+    from app.schemas.topology import EdgeSnapshot, NodeSnapshot, TopologyIntro
+    design_intro = None
+    if topo.design_intro:
+        try:
+            design_intro = TopologyIntro.model_validate_json(topo.design_intro)
+        except ValueError:
+            design_intro = None
     return TopologySnapshot(
         name=topo.name,
         category=topo.category,
         description=topo.description,
         site_id=topo.site_id,
+        design_intro=design_intro,
         nodes=[
             NodeSnapshot(
                 id=n.id,
@@ -413,7 +426,7 @@ def build_snapshot(db: Session, topo_id: int) -> TopologySnapshot:
                 status=n.status, connection_type=n.connection_type, is_group=n.is_group,
                 node_type=n.node_type,
                 layer=n.layer, zone=n.zone, pos_x=n.pos_x, pos_y=n.pos_y,
-                width=n.width, height=n.height, notes=n.notes,
+                width=n.width, height=n.height, notes=n.notes, config_note=n.config_note,
             )
             for n in nodes
         ],
@@ -422,7 +435,7 @@ def build_snapshot(db: Session, topo_id: int) -> TopologySnapshot:
                 id=e.id,
                 source_node_id=e.source_node_id, target_node_id=e.target_node_id,
                 link_id=e.link_id, is_decorative=e.is_decorative,
-                line_style=e.line_style, notes=e.notes,
+                line_style=e.line_style, link_role=e.link_role, notes=e.notes,
             )
             for e in edges
         ],
@@ -474,6 +487,10 @@ def apply_snapshot(db: Session, topo_id: int, snapshot: TopologySnapshot, reset_
     topo.category = snapshot.category
     topo.description = snapshot.description
     topo.site_id = snapshot.site_id
+    topo.design_intro = (
+        json.dumps(snapshot.design_intro.model_dump(), ensure_ascii=False)
+        if snapshot.design_intro is not None else None
+    )
 
     # 删除现有点和边（外键 CASCADE 会自动清理边）
     for node in list(db.scalars(select(TopologyNode).where(TopologyNode.topology_id == topo_id))):

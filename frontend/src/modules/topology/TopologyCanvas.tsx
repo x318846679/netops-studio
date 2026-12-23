@@ -3,23 +3,28 @@ import type { PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import cytoscape, { type Core, type ElementDefinition } from 'cytoscape'
 import ELK from 'elkjs/lib/elk.bundled.js'
-import { Button, Empty, Input, message, Modal, Space, Tag, Tooltip } from 'antd'
+import { Button, Empty, Input, message, Modal, Select, Space, Tag, Tooltip } from 'antd'
 import {
   ZoomInOutlined, ZoomOutOutlined, AimOutlined, ApartmentOutlined,
   ReloadOutlined, SaveOutlined, ExportOutlined, DesktopOutlined, ApiOutlined, DeleteOutlined,
-  EditOutlined, AppstoreOutlined,
+  EditOutlined, AppstoreOutlined, PlusOutlined, EyeOutlined, EyeInvisibleOutlined, FileTextOutlined,
 } from '@ant-design/icons'
 import { topologyApi } from '@/api/topology'
 import { assetsApi } from '@/api/assets'
-import { printersApi } from '@/api/printers'
 import { apiErrorMessage } from '@/api/client'
-import type { TopoEdge, TopoNode } from '@/types/topology'
+import { TOPOLOGY_CATEGORIES, type TopoEdge, type TopoNode, type TopologyIntro } from '@/types/topology'
 import { iconUrl } from '@/utils/iconUrl'
 import type { Device, Icon } from '@/types/assets'
-import type { Printer } from '@/types/printers'
+import {
+  edgeLineWidth, edgeStatusTone, effectiveNodeLayer, parseBandwidthMbps, resolveEdgeRole,
+} from './topologyDesign'
+import { exportTopologyPng } from './topologyExport'
 
 interface Props {
   topoId: number
+  topoName?: string
+  topoCategory?: string
+  topoVersion?: number
   nodes: TopoNode[]
   edges: TopoEdge[]
   icons: Icon[]
@@ -33,6 +38,10 @@ interface Props {
   onSave: () => void
   /** 递增后自动执行一次布局，用于 AI 分析采纳后的自动排版。 */
   layoutToken?: number
+  /** 演示拓扑的专业介绍（原理/应用场景/设计要点），由 AI 生成时写入 */
+  intro?: TopologyIntro | null
+  /** 设计体检定位到某个节点时递增 token，画布会选中并居中显示该节点 */
+  focusNode?: { nodeId: number; token: number } | null
 }
 
 // 设备卡片：顶部图标 + 名称 + IP/状态，比旧的图标方块更清晰专业
@@ -49,6 +58,43 @@ const MAX_GROUP_SIZE = 4000
 const STATUS_TEXT: Record<string, string> = {
   online: '在线', offline: '离线', maintenance: '维护', unknown: '未知',
 }
+/** 示意设备（不关联真实资产）可选的设备类型，取值与图标库 device_type 对齐 */
+const FREE_DEVICE_TYPES: Array<{ value: string; label: string }> = [
+  { value: 'router', label: '路由器' },
+  { value: 'switch', label: '交换机' },
+  { value: 'firewall', label: '防火墙' },
+  { value: 'server', label: '服务器' },
+  { value: 'wireless_ap', label: '无线AP' },
+  { value: 'security', label: '安全设备' },
+  { value: 'access_device', label: '接入设备' },
+  { value: 'network_cloud', label: '互联网/云' },
+  { value: 'terminal', label: '终端' },
+  { value: 'printer', label: '打印机' },
+]
+const DEVICE_TYPE_LABEL: Record<string, string> = Object.fromEntries(
+  FREE_DEVICE_TYPES.map((item) => [item.value, item.label]),
+)
+/** 连线标签：只展示短标签，避免把「自动分析」写入的长证据文本当成连线文字 */
+const EDGE_LABEL_MAX = 24
+const edgeLabelFor = (edge: TopoEdge): string => {
+  let base = ''
+  if (edge.port_label) {
+    base = edge.port_label
+  } else {
+    const notes = (edge.notes ?? '').trim()
+    // 仅短备注（如 AI 生成的 10GE）作为标签；长证据文本只保留在属性面板里
+    if (notes && notes.length <= EDGE_LABEL_MAX && !notes.includes('\n')) {
+      base = notes
+    } else if (!edge.is_decorative) {
+      const linkName = (edge.link_name ?? '链路').trim()
+      base = linkName.length > EDGE_LABEL_MAX ? `${linkName.slice(0, EDGE_LABEL_MAX)}…` : linkName
+    }
+  }
+  const bandwidth = (edge.bandwidth ?? '').trim()
+  if (bandwidth && base && !base.includes(bandwidth)) return `${base}·${bandwidth}`
+  if (bandwidth && !base) return bandwidth
+  return base
+}
 const subLabelFor = (n: TopoNode): string => {
   if (n.is_group) return ''
   const status = n.status ? (STATUS_TEXT[n.status] ?? n.status) : ''
@@ -56,20 +102,32 @@ const subLabelFor = (n: TopoNode): string => {
   if (n.node_type === 'printer') {
     return [n.printer_ip ?? n.device_ip, status ? `打印机 · ${status}` : '打印机'].filter(Boolean).join(' · ')
   }
+  // 示意设备：未关联真实资产，显示类型/IP/状态
+  if (!n.device_id) {
+    const typeLabel = n.device_type ? (DEVICE_TYPE_LABEL[n.device_type] ?? n.device_type) : '示意设备'
+    return [typeLabel, n.device_ip, status].filter(Boolean).join(' · ')
+  }
   return [n.device_ip, status].filter(Boolean).join(' · ')
 }
 
 type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se'
 
 export default function TopologyCanvas({
-  topoId, nodes, edges, icons, selectedId, onSelectNode, onSelectEdge, onRemoteLogin,
-  onShowInterfaces, onLayoutApplied, onChanged, onSave, layoutToken = 0,
+  topoId, topoName = '未命名拓扑', topoCategory, topoVersion, nodes, edges, icons, selectedId,
+  onSelectNode, onSelectEdge, onRemoteLogin, onShowInterfaces, onLayoutApplied, onChanged, onSave,
+  layoutToken = 0, intro = null, focusNode = null,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const badgeLayerRef = useRef<HTMLDivElement>(null)
   const badgeNodesRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const statusLayerRef = useRef<HTMLDivElement>(null)
   const statusNodesRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const [introOpen, setIntroOpen] = useState(true)
+  const [legendOpen, setLegendOpen] = useState(true)
+  const [configListOpen, setConfigListOpen] = useState(false)
+  const [exporting, setExporting] = useState(false)
+  /** 最近一次自动布局前的位置，用于一键撤销布局 */
+  const lastLayoutRef = useRef<Array<{ id: number; x: number; y: number }> | null>(null)
   const cyRef = useRef<Core | null>(null)
   const linkingModeRef = useRef(false)
   const linkSourceRef = useRef<string | null>(null)
@@ -85,9 +143,12 @@ export default function TopologyCanvas({
   const [pointPickerOpen, setPointPickerOpen] = useState(false)
   const [pointName, setPointName] = useState('')
   const [pointIconId, setPointIconId] = useState<number | null>(null)
-  const [printerPickerOpen, setPrinterPickerOpen] = useState(false)
-  const [printers, setPrinters] = useState<Printer[]>([])
-  const [printerKeyword, setPrinterKeyword] = useState('')
+  const [freeDeviceOpen, setFreeDeviceOpen] = useState(false)
+  const [freeName, setFreeName] = useState('')
+  const [freeType, setFreeType] = useState('switch')
+  const [freeIp, setFreeIp] = useState('')
+  const [freeStatus, setFreeStatus] = useState<string | undefined>(undefined)
+  const [freeIconId, setFreeIconId] = useState<number | null>(null)
   const [linkPickerOpen, setLinkPickerOpen] = useState(false)
   const [pendingLink, setPendingLink] = useState<{ source: number; target: number } | null>(null)
   const [availableLinks, setAvailableLinks] = useState<Array<{
@@ -384,15 +445,21 @@ export default function TopologyCanvas({
         {
           selector: 'edge',
           style: {
-            'width': 2,
+            // 线宽随带宽变化：物理链路的 1GE/10GE/40GE 一眼可辨
+            'width': 'data(lineWidth)',
             'line-color': '#8c8c8c',
             'target-arrow-color': '#8c8c8c',
-            'target-arrow-shape': 'triangle',
+            // 物理链路/冗余链路无箭头；逻辑链路（role=logical）才显示方向箭头
+            'target-arrow-shape': 'none',
+            'arrow-scale': 0.9,
             // 默认直线连接；可在连线属性/右键菜单中切换为直角折线
             'curve-style': 'straight',
             'label': 'data(label)',
             'font-size': 10,
             'color': '#595959',
+            // 标签过长时按最大宽度换行，避免连线文字横向撑出画面
+            'text-wrap': 'wrap',
+            'text-max-width': '120',
             'text-background-color': '#ffffff',
             'text-background-opacity': 0.85,
             'text-background-padding': '3',
@@ -403,8 +470,32 @@ export default function TopologyCanvas({
           },
         },
         {
-          selector: 'edge[isDecorative = "true"]',
-          style: { 'line-style': 'dashed' },
+          // 逻辑链路：蓝色 + 方向箭头
+          selector: 'edge[role = "logical"]',
+          style: {
+            'line-color': '#1668dc',
+            'target-arrow-color': '#1668dc',
+            'target-arrow-shape': 'triangle',
+          },
+        },
+        {
+          // 冗余/备份链路：橙色虚线
+          selector: 'edge[role = "backup"]',
+          style: {
+            'line-style': 'dashed',
+            'line-color': '#fa8c16',
+            'target-arrow-color': '#fa8c16',
+          },
+        },
+        {
+          // 链路正常：绿色
+          selector: 'edge[statusTone = "up"]',
+          style: { 'line-color': '#52c41a', 'target-arrow-color': '#52c41a' },
+        },
+        {
+          // 链路故障：红色强调
+          selector: 'edge[statusTone = "down"]',
+          style: { 'line-color': '#ff4d4f', 'target-arrow-color': '#ff4d4f' },
         },
         {
           selector: 'edge[lineStyle = "orthogonal"]',
@@ -465,11 +556,12 @@ export default function TopologyCanvas({
         nodeId: Number(evt.target.id().replace('n', '')),
       })
     })
-    // 双击区域/点位/打印机节点重命名，双击真实设备节点直接打开终端
+    // 双击区域/点位/打印机/示意设备节点重命名，双击真实设备节点直接打开终端
     cy.on('dbltap', 'node', (evt) => {
       const id = Number(evt.target.id().replace('n', ''))
       const type = evt.target.data('type')
-      if (type === 'group' || type === 'point' || type === 'printer') {
+      const isFreeDevice = evt.target.data('freeDevice') === 'true'
+      if (type === 'group' || type === 'point' || type === 'printer' || isFreeDevice) {
         const name = String(evt.target.data('label') ?? '')
         setRenameTarget({ id, name })
         setRenameValue(name)
@@ -479,10 +571,10 @@ export default function TopologyCanvas({
       onRemoteLoginRef.current(id)
     })
     // 悬停真实设备节点时显示手型光标，提示可双击登录
-    cy.on('mouseover', 'node[type = "device"]', () => {
+    cy.on('mouseover', 'node[hasDevice = "true"]', () => {
       containerRef.current?.classList.add('cy-device-hover')
     })
-    cy.on('mouseout', 'node[type = "device"]', () => {
+    cy.on('mouseout', 'node[hasDevice = "true"]', () => {
       containerRef.current?.classList.remove('cy-device-hover')
     })
     cy.on('cxttap', 'edge', (evt) => {
@@ -550,12 +642,15 @@ export default function TopologyCanvas({
           type: n.is_group ? 'group'
             : n.node_type === 'point' ? 'point'
               : n.node_type === 'printer' ? 'printer' : 'device',
+          freeDevice: String(n.node_type === 'device' && !n.device_id),
+          hasDevice: String(!!n.device_id),
           ifCount: n.interface_count ?? 0,
           ifUp: n.interface_up_count ?? 0,
           ifDown: n.interface_down_count ?? 0,
           ifBadge: (n.interface_count ?? 0) > 0
             ? `${n.interface_count}口 ${n.interface_up_count ?? 0}↑`
             : '',
+          layer: effectiveNodeLayer(n),
           width: n.is_group ? (n.width ?? DEFAULT_GROUP_W) : NODE_W,
           height: n.is_group ? (n.height ?? DEFAULT_GROUP_H) : NODE_H,
         },
@@ -567,10 +662,14 @@ export default function TopologyCanvas({
           id: `e${e.id}`,
           source: `n${e.source_node_id}`,
           target: `n${e.target_node_id}`,
-          label: e.port_label
-            ?? (e.is_decorative ? '' : (e.link_name ?? '链路')),
+          label: edgeLabelFor(e),
           isDecorative: String(e.is_decorative),
           lineStyle: e.line_style === 'orthogonal' ? 'orthogonal' : 'straight',
+          role: resolveEdgeRole(e),
+          statusTone: edgeStatusTone(e.link_status),
+          lineWidth: edgeLineWidth(
+            parseBandwidthMbps(e.bandwidth ?? e.notes ?? e.port_label ?? ''),
+          ),
         },
       })),
     ]
@@ -592,6 +691,23 @@ export default function TopologyCanvas({
     void runAutoLayoutRef.current({ auto: true })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layoutToken])
+
+  // 设计体检定位：选中并居中显示目标节点
+  useEffect(() => {
+    if (!focusNode) return
+    const cy = cyRef.current
+    if (!cy) return
+    const node = cy.getElementById(`n${focusNode.nodeId}`)
+    if (node.empty()) return
+    onSelectNode(focusNode.nodeId)
+    onSelectEdge(null)
+    node.select()
+    cy.animate(
+      { center: { eles: node }, zoom: Math.max(cy.zoom(), 1.1) },
+      { duration: 260 },
+    )
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusNode?.token])
 
   const handleLinkComplete = (targetId: number) => {
     const sourceId = linkSourceRef.current
@@ -638,6 +754,30 @@ export default function TopologyCanvas({
     message.info('请点击目标节点完成连线')
   }
 
+  const undoLayout = async () => {
+    const prev = lastLayoutRef.current
+    const cy = cyRef.current
+    if (!prev || !cy) return
+    lastLayoutRef.current = null
+    cy.batch(() => {
+      prev.forEach(({ id, x, y }) => {
+        const node = cy.getElementById(`n${id}`)
+        if (!node.empty()) node.position({ x, y })
+      })
+    })
+    cy.fit(undefined, 60)
+    try {
+      await Promise.all(prev.map(({ id, x, y }) => (
+        topologyApi.updateNode(topoId, id, { pos_x: x, pos_y: y })
+      )))
+      message.success('已撤销本次自动布局，位置已恢复')
+      onLayoutApplied()
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    }
+  }
+
+  // 自动布局：以节点的 layer（0 出口 → 7 终端）作为分区约束自上而下排布。
   const runAutoLayout = async ({ auto = false }: { auto?: boolean } = {}) => {
     const cy = cyRef.current
     if (!cy || cy.nodes().length === 0) {
@@ -647,23 +787,37 @@ export default function TopologyCanvas({
     message.loading({ content: auto ? '分析结果已应用，正在自动布局...' : '正在自动布局...', key: 'layout' })
     try {
       const elk = new ELK()
+      const nonGroups = cy.nodes().toArray().filter((n) => n.data('type') !== 'group')
+      // 房间/区域节点属于室内平面图语义，不参与逻辑拓扑分层
+      const layoutIds = new Set(nonGroups.map((n) => n.id()))
+      const layoutEdges = cy.edges().toArray().filter((e) => layoutIds.has(e.source().id()) && layoutIds.has(e.target().id()))
+      const before = nonGroups.map((n) => {
+        const p = n.position()
+        return { id: Number(n.id().replace('n', '')), x: p.x, y: p.y }
+      })
+
       const graph = {
         id: 'root',
         layoutOptions: {
           'elk.algorithm': 'layered',
-          'elk.direction': 'RIGHT',
+          'elk.direction': 'DOWN',
+          // 按 layer 分区：分区号越小越靠上，保证「出口→安全→核心→汇聚→接入→业务」的阅读顺序
+          'elk.partitioning.activate': 'true',
           'elk.spacing.nodeNode': '60',
-          'elk.layered.spacing.nodeNodeBetweenLayers': '100',
+          'elk.layered.spacing.nodeNodeBetweenLayers': '90',
           'elk.layered.crossingMinimization.strategy': 'LAYER_SWEEP',
           'elk.layered.considerModelOrder.strategy': 'NODES_AND_EDGES',
           'elk.edgeRouting': 'ORTHOGONAL',
         },
-        children: cy.nodes().map((n) => ({
+        children: nonGroups.map((n) => ({
           id: n.id(),
           width: n.width(),
           height: n.height(),
+          layoutOptions: {
+            'elk.partitioning.partition': String(Number(n.data('layer') ?? 3)),
+          },
         })),
-        edges: cy.edges().map((e) => ({
+        edges: layoutEdges.map((e) => ({
           id: e.id(),
           sources: [e.source().id()],
           targets: [e.target().id()],
@@ -672,23 +826,40 @@ export default function TopologyCanvas({
       const layout = await elk.layout(graph)
       const positions: Record<string, { x: number; y: number }> = {}
       for (const child of layout.children ?? []) {
-        positions[child.id] = { x: (child.x ?? 0) + (child.width ?? NODE_W) / 2, y: (child.y ?? 0) + (child.height ?? NODE_H) / 2 }
+        positions[child.id] = {
+          x: (child.x ?? 0) + (child.width ?? NODE_W) / 2,
+          y: (child.y ?? 0) + (child.height ?? NODE_H) / 2,
+        }
       }
       cy.batch(() => {
-        cy.nodes().forEach((n) => {
+        nonGroups.forEach((n) => {
           const pos = positions[n.id()]
           if (pos) n.position(pos)
         })
       })
       cy.fit(undefined, 60)
       // 持久化布局结果
-      await Promise.all(cy.nodes().map((n) => {
+      await Promise.all(nonGroups.map((n) => {
         const p = n.position()
         return topologyApi.updateNode(topoId, Number(n.id().replace('n', '')), { pos_x: p.x, pos_y: p.y })
       }))
+      lastLayoutRef.current = before
       message.success({
-        content: auto ? 'AI 分析结果已应用，已自动布局并保存' : '自动布局完成并已保存',
         key: 'layout',
+        duration: 6,
+        content: (
+          <span>
+            {auto ? 'AI 分析结果已应用，已自动布局并保存' : '自动布局完成并已保存'}
+            <Button
+              type="link"
+              size="small"
+              style={{ padding: 0, height: 'auto', marginLeft: 8 }}
+              onClick={() => void undoLayout()}
+            >
+              撤销布局
+            </Button>
+          </span>
+        ),
       })
       onLayoutApplied()
     } catch (e) {
@@ -830,28 +1001,6 @@ export default function TopologyCanvas({
     } catch (e) { message.error(apiErrorMessage(e)) }
   }
 
-  const openPrinterPicker = () => {
-    printersApi.list().then(setPrinters).catch(() => setPrinters([]))
-    setPrinterKeyword('')
-    setPrinterPickerOpen(true)
-  }
-
-  const addPrinterNode = async (printer: Printer) => {
-    try {
-      const printerIcon = icons.find((icon) => /printer|打印/i.test(`${icon.file_path} ${icon.name_zh ?? ''}`))
-      await topologyApi.addNode(topoId, {
-        node_type: 'printer',
-        printer_id: printer.id,
-        icon_id: printerIcon?.id,
-        pos_x: 240 + Math.random() * 200,
-        pos_y: 160 + Math.random() * 160,
-      })
-      message.success(`已将打印机「${printer.name}」添加到拓扑`)
-      setPrinterPickerOpen(false)
-      onChanged()
-    } catch (e) { message.error(apiErrorMessage(e)) }
-  }
-
   const addGroupNode = async () => {
     try {
       const created = await topologyApi.addNode(topoId, {
@@ -883,6 +1032,48 @@ export default function TopologyCanvas({
       })
       message.success(`已添加终端点位「${name}」`)
       setPointPickerOpen(false)
+      await onChanged()
+      onSelectNode(created.id)
+    } catch (e) { message.error(apiErrorMessage(e)) }
+  }
+
+  const freeDeviceIcons = icons.filter((icon) => (
+    !freeType || (icon.device_type ?? '') === freeType
+  ))
+
+  const openFreeDeviceModal = () => {
+    setFreeName('')
+    setFreeType('switch')
+    setFreeIp('')
+    setFreeStatus(undefined)
+    setFreeIconId(null)
+    setFreeDeviceOpen(true)
+  }
+
+  const addFreeDeviceNode = async () => {
+    const name = freeName.trim()
+    if (!name) {
+      message.warning('请输入设备名称')
+      return
+    }
+    try {
+      // 未手动选图标时，按设备类型自动匹配图标库里的同类图标
+      const iconId = freeIconId
+        ?? icons.find((icon) => (icon.device_type ?? '') === freeType)?.id
+        ?? null
+      const created = await topologyApi.addNode(topoId, {
+        node_type: 'device',
+        name,
+        device_type: freeType,
+        device_ip: freeIp.trim() || null,
+        icon_id: iconId,
+        status: freeStatus ?? null,
+        layer: 0,
+        pos_x: 220 + Math.random() * 200,
+        pos_y: 160 + Math.random() * 140,
+      })
+      message.success(`已添加示意设备「${name}」（不关联真实资产）`)
+      setFreeDeviceOpen(false)
       await onChanged()
       onSelectNode(created.id)
     } catch (e) { message.error(apiErrorMessage(e)) }
@@ -981,9 +1172,11 @@ export default function TopologyCanvas({
     const name = renameValue.trim()
     const target = nodes.find((n) => n.id === renameTarget.id)
     const targetType = target?.node_type
+    const targetIsFreeDevice = targetType === 'device' && !target?.device_id
     if (!name) {
       message.warning(targetType === 'point'
-        ? '请输入点位名称' : targetType === 'printer' ? '请输入打印机显示名称' : '请输入区域名称')
+        ? '请输入点位名称' : targetType === 'printer' ? '请输入打印机显示名称'
+          : targetIsFreeDevice ? '请输入设备名称' : '请输入区域名称')
       return
     }
     setRenameBusy(true)
@@ -994,7 +1187,8 @@ export default function TopologyCanvas({
         cardLabel: target?.is_group ? name : `${name}\n${subLabelFor({ ...target, name } as TopoNode)}`,
       })
       message.success(targetType === 'point'
-        ? '点位名称已更新' : targetType === 'printer' ? '打印机名称已更新' : '区域名称已更新')
+        ? '点位名称已更新' : targetType === 'printer' ? '打印机名称已更新'
+          : targetIsFreeDevice ? '设备名称已更新' : '区域名称已更新')
       setRenameTarget(null)
       onChanged()
     } catch (e) {
@@ -1004,28 +1198,49 @@ export default function TopologyCanvas({
     }
   }
 
-  const exportPng = () => {
+  // 导出：把 Cytoscape 图形与配置标注、状态点、接口徽标、图例、拓扑说明合成一张图
+  const exportPng = async () => {
     const cy = cyRef.current
     if (!cy) return
-    const data = cy.png({ full: true, scale: 2, bg: '#ffffff' })
-    const a = document.createElement('a')
-    a.href = data
-    a.download = `topology-${topoId}.png`
-    a.click()
-    message.success('拓扑图片已导出')
+    if (cy.nodes().length === 0) {
+      message.info('画布为空，没有可导出的内容')
+      return
+    }
+    setExporting(true)
+    try {
+      await exportTopologyPng({
+        cy,
+        nodes,
+        topoName,
+        topoCategory: topoCategory ? (TOPOLOGY_CATEGORIES[topoCategory] ?? topoCategory) : undefined,
+        topoVersion,
+        intro,
+      })
+      message.success('拓扑图片已导出（含图例、拓扑说明与配置清单附录）')
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '导出失败')
+    } finally {
+      setExporting(false)
+    }
   }
 
   const contextNode = contextMenu?.nodeId ? nodes.find((n) => n.id === contextMenu.nodeId) ?? null : null
   const contextEdge = contextMenu?.edgeId ? edges.find((e) => e.id === contextMenu.edgeId) ?? null : null
   const isPoint = !!contextNode && contextNode.node_type === 'point'
   const isPrinter = !!contextNode && contextNode.node_type === 'printer'
+  const isVirtualDevice = !!contextNode && !contextNode.is_group
+    && contextNode.node_type === 'device' && !contextNode.device_id
   const renameIsPoint = !!renameTarget && nodes.find((n) => n.id === renameTarget.id)?.node_type === 'point'
   const renameIsPrinter = !!renameTarget && nodes.find((n) => n.id === renameTarget.id)?.node_type === 'printer'
+  const renameIsVirtual = !!renameTarget && (() => {
+    const target = nodes.find((n) => n.id === renameTarget.id)
+    return !!target && !target.is_group && target.node_type === 'device' && !target.device_id
+  })()
   const canLogin = !!contextNode && !contextNode.is_group && !!contextNode.device_id
   const canShowInterfaces = !!contextNode && !contextNode.is_group && !!contextNode.device_id
 
   return (
-    <div style={{ position: 'relative', height: '100%', border: '1px solid #d9d9d9', borderRadius: 6, overflow: 'hidden' }}>
+    <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', height: '100%', border: '1px solid #d9d9d9', borderRadius: 6, overflow: 'hidden' }}>
       <div style={{
         position: 'absolute', top: 8, left: 8, zIndex: 10,
         background: 'rgba(255,255,255,.95)', padding: 6, borderRadius: 6,
@@ -1038,12 +1253,27 @@ export default function TopologyCanvas({
           <Tooltip title="自动布局 (ELK)"><Button size="small" icon={<ApartmentOutlined />} onClick={() => void runAutoLayout()} /></Tooltip>
           <Tooltip title="按区域整理终端，网格对齐"><Button size="small" icon={<AppstoreOutlined />} onClick={() => void tidyLayout()}>整理布局</Button></Tooltip>
           <Button size="small" icon={<ReloadOutlined />} onClick={openDevicePicker}>添加设备</Button>
-          <Button size="small" onClick={openPrinterPicker}>添加打印机</Button>
+          <Button size="small" icon={<PlusOutlined />} onClick={openFreeDeviceModal}>添加示意设备</Button>
           <Button size="small" onClick={addGroupNode}>添加区域</Button>
           <Button size="small" onClick={openPointPicker}>添加点位</Button>
           <Button size="small" type={linkingMode ? 'primary' : 'default'} onClick={startLinking}>连线</Button>
           <Button size="small" icon={<SaveOutlined />} onClick={onSave}>保存</Button>
-          <Button size="small" icon={<ExportOutlined />} onClick={exportPng}>导出 PNG</Button>
+          <Button
+            size="small"
+            icon={<FileTextOutlined />}
+            onClick={() => setConfigListOpen(true)}
+            disabled={!nodes.some((n) => !n.is_group && (n.config_note ?? '').trim())}
+          >
+            配置清单
+          </Button>
+          <Tooltip title={legendOpen ? '隐藏图例' : '显示图例'}>
+            <Button
+              size="small"
+              icon={legendOpen ? <EyeOutlined /> : <EyeInvisibleOutlined />}
+              onClick={() => setLegendOpen((v) => !v)}
+            />
+          </Tooltip>
+          <Button size="small" icon={<ExportOutlined />} loading={exporting} onClick={() => void exportPng()}>导出 PNG</Button>
         </Space>
       </div>
       {linkingMode && (
@@ -1056,7 +1286,7 @@ export default function TopologyCanvas({
           区域=房间（始终在最底层），点位=终端；拖好位置后点「整理布局」可自动网格对齐，Shift 框选可整体移动
         </div>
       )}
-      <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+      <div style={{ position: 'relative', flex: 1, minHeight: 0, width: '100%' }}>
         <div ref={containerRef} style={{ width: '100%', height: '100%' }} onClick={() => setContextMenu(null)} />
         <div ref={badgeLayerRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
         <div ref={statusLayerRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
@@ -1089,12 +1319,67 @@ export default function TopologyCanvas({
             })}
           </>
         )}
-      </div>
       {nodes.length === 0 && (
         <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', pointerEvents: 'none' }}>
-          <Empty description="拓扑为空，点击「添加设备」开始" />
+          <Empty description="拓扑为空，点击「添加设备」或「添加示意设备」开始" />
         </div>
       )}
+      {intro && (intro.principle || intro.scenarios?.length || intro.key_points?.length) && (
+        <div
+          style={{
+            position: 'absolute', left: 12, bottom: 12, zIndex: 12,
+            width: 380, maxWidth: 'calc(100% - 24px)', maxHeight: '50%',
+            display: 'flex', flexDirection: 'column',
+            background: 'rgba(255,255,255,.95)', border: '1px solid #d9d9d9',
+            borderRadius: 8, boxShadow: '0 4px 14px rgba(0,0,0,.12)', overflow: 'hidden',
+          }}
+        >
+          <div
+            onClick={() => setIntroOpen((v) => !v)}
+            style={{
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+              padding: '6px 10px', cursor: 'pointer', userSelect: 'none',
+              borderBottom: introOpen ? '1px solid #f0f0f0' : undefined,
+              background: '#fafafa',
+            }}
+          >
+            <span style={{ fontWeight: 600, fontSize: 13, color: '#262626' }}>拓扑说明 · 原理与应用场景</span>
+            <span style={{ fontSize: 12, color: '#1668dc' }}>{introOpen ? '收起' : '展开'}</span>
+          </div>
+          {introOpen && (
+            <div style={{ padding: '8px 10px', overflowY: 'auto', fontSize: 12, lineHeight: 1.7, color: '#595959' }}>
+              {intro.principle && (
+                <div style={{ marginBottom: 8 }}>
+                  <div style={{ fontWeight: 600, color: '#262626', marginBottom: 2 }}>拓扑原理</div>
+                  <div>{intro.principle}</div>
+                </div>
+              )}
+              {intro.scenarios?.length > 0 && (
+                <div style={{ marginBottom: 8 }}>
+                  <div style={{ fontWeight: 600, color: '#262626', marginBottom: 2 }}>应用场景</div>
+                  <ul style={{ margin: 0, paddingLeft: 18 }}>
+                    {intro.scenarios.map((item, index) => (
+                      <li key={`${item}-${index}`}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {intro.key_points?.length > 0 && (
+                <div>
+                  <div style={{ fontWeight: 600, color: '#262626', marginBottom: 2 }}>设计要点</div>
+                  <ul style={{ margin: 0, paddingLeft: 18 }}>
+                    {intro.key_points.map((item, index) => (
+                      <li key={`${item}-${index}`}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      </div>
+      {legendOpen && <TopologyLegend />}
       {contextMenu && createPortal(
         <div
           onClick={(e) => e.stopPropagation()}
@@ -1128,7 +1413,7 @@ export default function TopologyCanvas({
               远程登录
             </Button>
           )}
-          {(contextNode?.is_group || isPoint || isPrinter) && contextNode && (
+          {(contextNode?.is_group || isPoint || isPrinter || isVirtualDevice) && contextNode && (
             <Button
               type="text" size="small" block icon={<EditOutlined />} style={{ justifyContent: 'flex-start' }}
               onClick={() => {
@@ -1137,7 +1422,7 @@ export default function TopologyCanvas({
                 setContextMenu(null)
               }}
             >
-              {contextNode.is_group ? '重命名区域' : isPrinter ? '重命名打印机' : '重命名点位'}
+              {contextNode.is_group ? '重命名区域' : isPrinter ? '重命名打印机' : isVirtualDevice ? '重命名设备' : '重命名点位'}
             </Button>
           )}
           {contextEdge && (
@@ -1167,7 +1452,7 @@ export default function TopologyCanvas({
       )}
 
       <Modal
-        title={renameIsPrinter ? '重命名打印机' : renameIsPoint ? '重命名点位' : '重命名区域'}
+        title={renameIsPrinter ? '重命名打印机' : renameIsPoint ? '重命名点位' : renameIsVirtual ? '重命名设备' : '重命名区域'}
         open={renameTarget !== null}
         onCancel={() => setRenameTarget(null)}
         onOk={() => void submitRename()}
@@ -1180,11 +1465,80 @@ export default function TopologyCanvas({
           value={renameValue}
           maxLength={128}
           showCount
-          placeholder={renameIsPrinter ? '请输入打印机显示名称' : renameIsPoint ? '请输入点位名称' : '请输入区域名称'}
+          placeholder={renameIsPrinter ? '请输入打印机显示名称' : renameIsPoint ? '请输入点位名称' : renameIsVirtual ? '请输入设备名称' : '请输入区域名称'}
           onChange={(e) => setRenameValue(e.target.value)}
           onPressEnter={() => void submitRename()}
           autoFocus
         />
+      </Modal>
+
+      <Modal
+        title="添加示意设备（不关联真实资产）"
+        open={freeDeviceOpen}
+        onCancel={() => setFreeDeviceOpen(false)}
+        onOk={() => void addFreeDeviceNode()}
+        okText="添加"
+        cancelText="取消"
+        width={520}
+      >
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ marginBottom: 4, fontSize: 12, color: '#595959' }}>设备名称</div>
+          <Input
+            value={freeName}
+            maxLength={128}
+            placeholder="例如：核心交换机-01、防火墙-A"
+            onChange={(e) => setFreeName(e.target.value)}
+            onPressEnter={() => void addFreeDeviceNode()}
+            autoFocus
+          />
+        </div>
+        <div style={{ display: 'flex', gap: 12, marginBottom: 12 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ marginBottom: 4, fontSize: 12, color: '#595959' }}>设备类型</div>
+            <Select
+              style={{ width: '100%' }}
+              value={freeType}
+              options={FREE_DEVICE_TYPES}
+              onChange={(value) => { setFreeType(value); setFreeIconId(null) }}
+            />
+          </div>
+          <div style={{ flex: 1 }}>
+            <div style={{ marginBottom: 4, fontSize: 12, color: '#595959' }}>管理 IP（可选）</div>
+            <Input
+              value={freeIp}
+              maxLength={64}
+              placeholder="例如：10.0.0.1"
+              onChange={(e) => setFreeIp(e.target.value)}
+            />
+          </div>
+        </div>
+        <div style={{ marginBottom: 12 }}>
+          <div style={{ marginBottom: 4, fontSize: 12, color: '#595959' }}>图标（可选，默认按类型自动匹配）</div>
+          {freeDeviceIcons.length ? (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, 1fr)', gap: 8, maxHeight: 210, overflowY: 'auto' }}>
+              {freeDeviceIcons.slice(0, 24).map((icon) => (
+                <div
+                  key={icon.id}
+                  title={icon.name_zh ?? icon.icon_id}
+                  onClick={() => setFreeIconId(freeIconId === icon.id ? null : icon.id)}
+                  style={{
+                    display: 'flex', alignItems: 'center', justifyContent: 'center',
+                    padding: 6, cursor: 'pointer', borderRadius: 6,
+                    border: `2px solid ${freeIconId === icon.id ? '#1668dc' : '#f0f0f0'}`,
+                    background: freeIconId === icon.id ? '#e6f4ff' : '#fff',
+                  }}
+                >
+                  <img src={iconUrl(icon.file_path)} alt="" style={{ width: 34, height: 34, objectFit: 'contain' }} />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div style={{ fontSize: 12, color: '#999' }}>图标库中暂无该类型图标，将使用默认卡片样式。</div>
+          )}
+        </div>
+        <div style={{ fontSize: 11, color: '#888' }}>
+          示意设备只存在于拓扑图中，不会写入设备资产台账；可在右侧属性面板继续修改名称、类型、IP 与图标。
+        </div>
       </Modal>
 
       <Modal
@@ -1214,49 +1568,6 @@ export default function TopologyCanvas({
               </div>
             </div>
           ))}
-        </div>
-      </Modal>
-
-      <Modal
-        title="从打印机台账添加节点"
-        open={printerPickerOpen}
-        onCancel={() => setPrinterPickerOpen(false)}
-        footer={null}
-        width={600}
-      >
-        <input
-          placeholder="搜索打印机名称或 IP"
-          value={printerKeyword}
-          onChange={(e) => setPrinterKeyword(e.target.value)}
-          style={{ width: '100%', padding: '6px 10px', marginBottom: 12, border: '1px solid #d9d9d9', borderRadius: 4 }}
-        />
-        <div style={{ maxHeight: 400, overflowY: 'auto' }}>
-          {printers
-            .filter((p) => !nodes.some((n) => n.printer_id === p.id))
-            .filter((p) => !printerKeyword || p.name.includes(printerKeyword) || p.ip.includes(printerKeyword))
-            .map((printer) => (
-              <div
-                key={printer.id}
-                onClick={() => void addPrinterNode(printer)}
-                style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '8px 12px', cursor: 'pointer', borderBottom: '1px solid #f0f0f0' }}
-              >
-                <div>
-                  <div>
-                    {printer.name}{' '}
-                    <Tag color={printer.status === 'online' ? 'success' : printer.status === 'offline' ? 'default' : 'warning'}>
-                      {printer.status}
-                    </Tag>
-                  </div>
-                  <div style={{ fontSize: 11, color: '#888' }}>
-                    {[printer.brand, printer.model].filter(Boolean).join(' ') || '打印机'} · {printer.ip}
-                    {printer.location ? ` · ${printer.location}` : ''}
-                  </div>
-                </div>
-              </div>
-            ))}
-          {!printers.some((p) => !nodes.some((n) => n.printer_id === p.id)) && (
-            <Empty description="暂无可添加的打印机，请先到打印机管理创建" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-          )}
         </div>
       </Modal>
 
@@ -1325,6 +1636,87 @@ export default function TopologyCanvas({
           </div>
         </div>
       </Modal>
+
+      <Modal
+        title="设备建议配置清单"
+        open={configListOpen}
+        onCancel={() => setConfigListOpen(false)}
+        footer={null}
+        width={680}
+      >
+        <div style={{ maxHeight: '62vh', overflowY: 'auto' }}>
+          {nodes
+            .filter((n) => !n.is_group && (n.config_note ?? '').trim())
+            .map((n) => {
+              const parts = (n.config_note ?? '').split(/[；;]\s*/).map((s) => s.trim()).filter(Boolean)
+              return (
+                <div key={n.id} style={{ padding: '10px 4px', borderBottom: '1px solid #f0f0f0' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>{n.name}</Tag>
+                    {n.device_ip && <span style={{ fontSize: 12, color: '#8c8c8c' }}>{n.device_ip}</span>}
+                    {n.zone && <span style={{ fontSize: 12, color: '#8c8c8c' }}>· {n.zone}</span>}
+                  </div>
+                  {parts.length > 1 ? (
+                    <ol style={{ margin: 0, paddingLeft: 20, fontSize: 13, lineHeight: 1.8, color: '#262626' }}>
+                      {parts.map((part, index) => <li key={`${part}-${index}`}>{part}</li>)}
+                    </ol>
+                  ) : (
+                    <div style={{ fontSize: 13, lineHeight: 1.8, color: '#262626', whiteSpace: 'pre-wrap' }}>
+                      {n.config_note}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+        </div>
+        <div style={{ marginTop: 12, fontSize: 11, color: '#888' }}>
+          为保持图面整洁，建议配置不在设备旁直接展示；选中设备可在右侧属性面板编辑，导出 PNG 时配置清单会附在图纸末尾。
+        </div>
+      </Modal>
+    </div>
+  )
+}
+
+/** 画布底部图例条：独立于画布区域，不遮挡任何拓扑节点与连线 */
+function TopologyLegend() {
+  const dot = (color: string, label: string) => (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap' }} key={label}>
+      <span style={{ width: 9, height: 9, borderRadius: '50%', background: color, display: 'inline-block' }} />
+      <span>{label}</span>
+    </span>
+  )
+  const line = (color: string, label: string, opts: { dashed?: boolean; arrow?: boolean; width?: number } = {}) => (
+    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap' }} key={label}>
+      <svg width="28" height="12" style={{ flex: '0 0 auto' }}>
+        <line
+          x1="2" y1="6" x2={opts.arrow ? 22 : 26} y2="6"
+          stroke={color}
+          strokeWidth={opts.width ?? 2}
+          strokeDasharray={opts.dashed ? '5 3' : undefined}
+        />
+        {opts.arrow && <polygon points="26,6 20,2.5 20,9.5" fill={color} />}
+      </svg>
+      <span>{label}</span>
+    </span>
+  )
+  return (
+    <div
+      style={{
+        flex: '0 0 auto', width: '100%', boxSizing: 'border-box',
+        borderTop: '1px solid #e8e8e8', background: '#fafafa',
+        padding: '5px 12px', fontSize: 11, color: '#595959',
+        display: 'flex', alignItems: 'center', gap: 14, flexWrap: 'wrap', userSelect: 'none',
+      }}
+    >
+      <span style={{ fontWeight: 600, color: '#262626' }}>图例</span>
+      {dot('#52c41a', '在线')}
+      {dot('#bfbfbf', '离线')}
+      {dot('#fa8c16', '维护')}
+      {line('#8c8c8c', '物理链路')}
+      {line('#1668dc', '逻辑链路', { arrow: true })}
+      {line('#fa8c16', '冗余备份', { dashed: true })}
+      {line('#ff4d4f', '链路故障')}
+      {line('#8c8c8c', '10GE 加粗', { width: 3.6 })}
     </div>
   )
 }

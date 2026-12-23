@@ -1,3 +1,9 @@
+export interface TopologyIntro {
+  principle: string
+  scenarios: string[]
+  key_points: string[]
+}
+
 export interface Topology {
   id: number
   name: string
@@ -9,6 +15,7 @@ export interface Topology {
   updated_at: string
   node_count: number
   edge_count: number
+  design_intro?: TopologyIntro | null
 }
 
 export interface TopoNode {
@@ -33,6 +40,8 @@ export interface TopoNode {
   width: number | null
   height: number | null
   notes: string | null
+  /** 示意设备应做的网络配置（VLAN/路由/安全策略等），AI 生成演示拓扑时写入 */
+  config_note?: string | null
   icon_path: string | null
   device_name: string | null
   printer_name: string | null
@@ -48,6 +57,16 @@ export interface TopoNode {
 
 export type TopoEdgeLineStyle = 'straight' | 'orthogonal'
 
+/** 连线角色：auto=按关联链路自动判断，physical=物理链路，logical=逻辑链路，backup=冗余/备份链路 */
+export type EdgeLinkRole = 'auto' | 'physical' | 'logical' | 'backup'
+
+export const EDGE_LINK_ROLES: Array<{ value: EdgeLinkRole; label: string }> = [
+  { value: 'auto', label: '自动判断' },
+  { value: 'physical', label: '物理链路' },
+  { value: 'logical', label: '逻辑链路' },
+  { value: 'backup', label: '冗余备份' },
+]
+
 export interface TopoEdge {
   id: number
   topology_id: number
@@ -56,6 +75,7 @@ export interface TopoEdge {
   link_id: number | null
   is_decorative: boolean
   line_style: TopoEdgeLineStyle
+  link_role?: EdgeLinkRole
   notes: string | null
   link_name: string | null
   link_type: string | null
@@ -80,6 +100,7 @@ export interface TopologySnapshot {
   category: string
   description: string | null
   site_id: number | null
+  design_intro?: TopologyIntro | null
   nodes: Array<Record<string, unknown> & { id: number }>
   edges: Array<Record<string, unknown> & { id: number }>
 }
@@ -198,4 +219,45 @@ export const PREFIX_SOURCE_LABELS: Record<string, string> = {
   address_set: '地址集合',
   route: '静态路由',
   network_scan: '扫描网段',
+}
+
+/** AI 生成的演示拓扑节点（均为示意设备，不关联真实资产） */
+export interface GeneratedTopoNode {
+  key: string
+  name: string
+  device_type: string | null
+  device_ip: string | null
+  layer: number
+  zone: string | null
+  pos_x: number
+  pos_y: number
+  status: string | null
+  config_note?: string | null
+}
+
+export interface GeneratedTopoEdge {
+  source: string
+  target: string
+  label: string | null
+  line_style: TopoEdgeLineStyle
+  link_role?: EdgeLinkRole
+}
+
+export interface TopologyGenerateResult {
+  /** ai=大模型生成，rule=未启用/失败时按内置规则生成 */
+  source: 'ai' | 'rule'
+  model: string | null
+  summary: string
+  nodes: GeneratedTopoNode[]
+  edges: GeneratedTopoEdge[]
+  intro: TopologyIntro | null
+  applied: boolean
+  created_nodes: number
+  created_edges: number
+}
+
+export interface TopologyGeneratePayload {
+  description: string
+  apply?: boolean
+  replace?: boolean
 }

@@ -1054,6 +1054,23 @@ export default function Printers() {
           <>
             <Alert type="info" showIcon style={{ marginBottom: 12 }}
               message={queue.message} description={`查询时间：${queue.queried_at}`} />
+            {queue.printer && (queue.printer.printer_state_text || queue.printer.printer_name) && (
+              <Space wrap style={{ marginBottom: 12 }}>
+                {queue.printer.printer_name && <Tag>{queue.printer.printer_name}</Tag>}
+                {queue.printer.printer_state_text && (
+                  <Tag color={queue.printer.printer_state === 5 ? 'red' : queue.printer.printer_state === 4 ? 'blue' : 'green'}>
+                    设备状态：{queue.printer.printer_state_text}
+                  </Tag>
+                )}
+                {queue.printer.queued_count !== null && <Tag>排队作业：{queue.printer.queued_count}</Tag>}
+                {queue.printer.accepting_jobs !== null && (
+                  <Tag color={queue.printer.accepting_jobs ? 'green' : 'orange'}>
+                    {queue.printer.accepting_jobs ? '接收作业' : '暂停接收'}
+                  </Tag>
+                )}
+                {queue.printer.warnings && <Tag color="orange">告警：{queue.printer.warnings}</Tag>}
+              </Space>
+            )}
             <Table
               dataSource={queue.jobs}
               rowKey={(r) => r.job_id ?? `${r.name}-${r.created_at}`}

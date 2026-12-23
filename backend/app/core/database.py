@@ -137,9 +137,14 @@ def _ensure_columns() -> None:
             "height": "FLOAT",
             "node_type": "VARCHAR(16) NOT NULL DEFAULT 'device'",
             "printer_id": "INTEGER REFERENCES printers(id) ON DELETE SET NULL",
+            "config_note": "TEXT",
+        },
+        "topologies": {
+            "design_intro": "TEXT",
         },
         "topology_edges": {
             "line_style": "VARCHAR(16) NOT NULL DEFAULT 'straight'",
+            "link_role": "VARCHAR(16) NOT NULL DEFAULT 'auto'",
         },
         "printer_alerts": {
             "confirmations": "INTEGER NOT NULL DEFAULT 0",

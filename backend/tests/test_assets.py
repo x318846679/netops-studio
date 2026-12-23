@@ -396,11 +396,13 @@ def test_h5_rdp_session_token(client: TestClient, monkeypatch, tmp_path):
     assert connection["settings"]["height"] == "768"
     assert settings["expires"] > int(time.time() * 1000)
 
+    # username 现在允许省略（可按 credential_id 发起图形会话），缺用户名时应由业务层给出 409
     invalid = client.post(
         f"/api/v1/assets/devices/{device_id}/rdp-session",
         headers=headers, json={"username": "", "password": "x"},
     )
-    assert invalid.status_code == 422
+    assert invalid.status_code == 409
+    assert "用户名" in invalid.json()["message"]
 
     no_ip = client.post(
         "/api/v1/assets/devices",
@@ -540,3 +542,58 @@ def test_spa_fallback_missing_dist_is_actionable(monkeypatch, tmp_path):
     resp2 = main.spa_fallback("")
     assert resp2.status_code == 200
     assert resp2.path == dist / "index.html"
+
+
+def test_move_icon_category_batch_and_single(client: TestClient):
+    """图标管理：单个图标转移分类、批量转移分类、非法参数校验。"""
+    headers = _auth(client)
+    client.post("/api/v1/assets/icons/import", headers=headers)
+    icons = client.get("/api/v1/assets/icons", headers=headers).json()
+    picks = [i for i in icons if i["category"] == "switch"][:2]
+    assert len(picks) == 2
+    ids = [i["id"] for i in picks]
+    originals = [(i["id"], i["category"], i["name_zh"]) for i in picks]
+    try:
+        # 单个更新：同时改分类与中文名
+        single = client.put(
+            f"/api/v1/assets/icons/{ids[0]}", headers=headers,
+            json={"category": "terminal", "name_zh": "测试终端图标"},
+        )
+        assert single.status_code == 200, single.text
+        assert single.json()["category"] == "terminal"
+        assert single.json()["name_zh"] == "测试终端图标"
+
+        # 批量转移
+        moved = client.post(
+            "/api/v1/assets/icons/move-category", headers=headers,
+            json={"icon_ids": ids, "category": "other"},
+        )
+        assert moved.status_code == 200, moved.text
+        assert moved.json() == {"updated": 2, "category": "other"}
+        after = {i["id"]: i for i in client.get("/api/v1/assets/icons", headers=headers).json()}
+        assert after[ids[0]]["category"] == "other"
+        assert after[ids[1]]["category"] == "other"
+
+        # 不存在的图标忽略，只更新存在的
+        partial = client.post(
+            "/api/v1/assets/icons/move-category", headers=headers,
+            json={"icon_ids": [ids[0], 999999], "category": "switch"},
+        )
+        assert partial.status_code == 200, partial.text
+        assert partial.json()["updated"] == 1
+
+        # 空图标列表 422；空分类 422
+        assert client.post(
+            "/api/v1/assets/icons/move-category", headers=headers,
+            json={"icon_ids": [], "category": "other"},
+        ).status_code == 422
+        assert client.post(
+            "/api/v1/assets/icons/move-category", headers=headers,
+            json={"icon_ids": ids, "category": ""},
+        ).status_code == 422
+    finally:
+        for icon_id, category, name_zh in originals:
+            client.put(
+                f"/api/v1/assets/icons/{icon_id}", headers=headers,
+                json={"category": category, "name_zh": name_zh},
+            )

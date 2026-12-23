@@ -3,7 +3,7 @@ import {
   Button, Card, Col, Empty, Form, Input, List, message, Modal,
   Row, Select, Space, Tag, theme, Typography, Upload,
 } from 'antd'
-import { PlusOutlined, DeleteOutlined, SaveOutlined, DownloadOutlined, UploadOutlined, HistoryOutlined, ThunderboltOutlined } from '@ant-design/icons'
+import { PlusOutlined, DeleteOutlined, SaveOutlined, DownloadOutlined, UploadOutlined, HistoryOutlined, ThunderboltOutlined, RobotOutlined, SafetyCertificateOutlined } from '@ant-design/icons'
 import { topologyApi } from '@/api/topology'
 import { assetsApi } from '@/api/assets'
 import { apiErrorMessage } from '@/api/client'
@@ -14,6 +14,8 @@ import TopologyCanvas from './TopologyCanvas'
 import NodePropertyPanel from './NodePropertyPanel'
 import DeviceInterfacePanel from './DeviceInterfacePanel'
 import TopologyAnalysisDrawer from './TopologyAnalysisDrawer'
+import TopologyAiDrawer from './TopologyAiDrawer'
+import TopologyCheckDrawer from './TopologyCheckDrawer'
 import AiAssistant from '@/components/AiAssistant'
 import DeviceTerminalDrawer from '@/modules/remote/DeviceTerminalDrawer'
 
@@ -39,6 +41,9 @@ export default function Topology() {
   const [interfaceTarget, setInterfaceTarget] = useState<TopoNode | null>(null)
   const [versions, setVersions] = useState<Array<{ id: number; version: number; description: string | null; created_at: string }>>([])
   const [analysisOpen, setAnalysisOpen] = useState(false)
+  const [aiDrawerOpen, setAiDrawerOpen] = useState(false)
+  const [checkOpen, setCheckOpen] = useState(false)
+  const [focusNode, setFocusNode] = useState<{ nodeId: number; token: number } | null>(null)
   const [autoLayoutToken, setAutoLayoutToken] = useState(0)
   const [form] = Form.useForm()
 
@@ -220,6 +225,20 @@ export default function Topology() {
             >
               自动分析
             </Button>
+            <Button
+              icon={<RobotOutlined />}
+              onClick={() => setAiDrawerOpen(true)}
+              disabled={!current}
+            >
+              AI 生成拓扑
+            </Button>
+            <Button
+              icon={<SafetyCertificateOutlined />}
+              onClick={() => setCheckOpen(true)}
+              disabled={!current}
+            >
+              设计体检
+            </Button>
             <AiAssistant module="topology" contextId={current?.id ?? null} />
             <Button icon={<SaveOutlined />} onClick={saveVersion} disabled={!current}>保存版本</Button>
             <Button icon={<HistoryOutlined />} onClick={openVersions} disabled={!current}>版本历史</Button>
@@ -239,6 +258,9 @@ export default function Topology() {
           <Col span={18} style={{ height: '100%' }}>
             <TopologyCanvas
               topoId={current.id}
+              topoName={current.name}
+              topoCategory={current.category}
+              topoVersion={current.current_version}
               nodes={nodes}
               edges={edges}
               icons={icons}
@@ -251,6 +273,8 @@ export default function Topology() {
               onChanged={loadCanvasData}
               onSave={saveVersion}
               layoutToken={autoLayoutToken}
+              intro={current.design_intro ?? null}
+              focusNode={focusNode}
             />
           </Col>
           <Col span={6} style={{ height: '100%', overflowY: 'auto' }}>
@@ -372,6 +396,32 @@ export default function Topology() {
           onApplied={async () => {
             await loadCanvasData()
             setAutoLayoutToken((token) => token + 1)
+          }}
+        />
+      )}
+
+      {current && (
+        <TopologyAiDrawer
+          open={aiDrawerOpen}
+          topoId={current.id}
+          onClose={() => setAiDrawerOpen(false)}
+          onApplied={async () => {
+            await loadCanvasData()
+            loadTopologies()
+            setAutoLayoutToken((token) => token + 1)
+          }}
+        />
+      )}
+
+      {current && (
+        <TopologyCheckDrawer
+          open={checkOpen}
+          onClose={() => setCheckOpen(false)}
+          nodes={nodes}
+          edges={edges}
+          onLocate={(nodeId) => {
+            setFocusNode((prev) => ({ nodeId, token: (prev?.token ?? 0) + 1 }))
+            setCheckOpen(false)
           }}
         />
       )}

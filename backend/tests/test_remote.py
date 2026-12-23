@@ -863,3 +863,154 @@ def test_open_remote_session_rejects_rdp_credential(client: TestClient):
     assert "RDP" in message
     assert "SSH" in message
     assert "WinError" not in message
+
+
+def _decode_graphical_token(token: str, key_file) -> dict:
+    import base64
+    import json
+
+    from cryptography.hazmat.primitives import padding
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    envelope = json.loads(base64.b64decode(token))
+    key = base64.b64decode(key_file.read_text(encoding="ascii"))
+    decryptor = Cipher(algorithms.AES(key), modes.CBC(base64.b64decode(envelope["iv"]))).decryptor()
+    padded = decryptor.update(base64.b64decode(envelope["value"])) + decryptor.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    return json.loads((unpadder.update(padded) + unpadder.finalize()).decode("ascii"))
+
+
+def test_graphical_rdp_vnc_credentials_and_session(client: TestClient, monkeypatch, tmp_path):
+    """RDP/VNC 凭据统一在远程运维模块管理，并可签发对应 type 的 H5 图形会话。"""
+    from app.services import rdp_gateway_service
+
+    key_file = tmp_path / "rdp_gateway.key"
+    monkeypatch.setattr(rdp_gateway_service, "KEY_FILE", key_file)
+    headers = _auth(client)
+    device_id = _create_device(client, headers, "图形会话测试设备", "192.168.20.30")
+
+    # 协议默认端口与校验规则
+    for protocol, port in (("rdp", 3389), ("vnc", 5900)):
+        resp = client.post(
+            "/api/v1/remote/credentials", headers=headers,
+            json={"device_id": device_id, "name": f"{protocol.upper()}凭据",
+                  "username": "ops", "secret": f"{protocol}Pass!", "protocol": protocol},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["port"] == port
+        assert resp.json()["protocol"] == protocol
+    # VNC 可留空用户名，但必须填写密码
+    vnc_only = client.post(
+        "/api/v1/remote/credentials", headers=headers,
+        json={"device_id": device_id, "name": "VNC仅密码凭据", "protocol": "vnc", "secret": "vncOnly!"},
+    )
+    assert vnc_only.status_code == 200, vnc_only.text
+    assert vnc_only.json()["username"] == ""
+    assert vnc_only.json()["has_secret"] is True
+    assert vnc_only.json()["port"] == 5900
+    # VNC 缺密码、SSH 缺密码均拒绝
+    bad_vnc = client.post(
+        "/api/v1/remote/credentials", headers=headers,
+        json={"device_id": device_id, "name": "缺密码VNC", "protocol": "vnc", "port": 5901},
+    )
+    assert bad_vnc.status_code == 422
+    bad = client.post(
+        "/api/v1/remote/credentials", headers=headers,
+        json={"device_id": device_id, "name": "缺密码SSH", "protocol": "ssh", "username": "admin"},
+    )
+    assert bad.status_code == 422
+
+    creds = client.get(
+        "/api/v1/remote/credentials", headers=headers, params={"device_id": device_id}
+    ).json()
+    assert {c["protocol"] for c in creds} >= {"rdp", "vnc"}
+    assert all("secret" not in c and "password" not in c for c in creds)
+
+    # 从远程运维模块签发 RDP 图形会话
+    rdp_cred = next(c for c in creds if c["protocol"] == "rdp")
+    rdp_session = client.post(
+        "/api/v1/remote/graphical-session", headers=headers,
+        json={"credential_id": rdp_cred["id"]},
+    )
+    assert rdp_session.status_code == 200, rdp_session.text
+    assert rdp_session.json()["protocol"] == "rdp"
+    rdp_conn = _decode_graphical_token(rdp_session.json()["token"], key_file)["connection"]
+    assert rdp_conn["type"] == "rdp"
+    # guacamole-lite 只从 settings 逐项取 connect 参数，type 必须同时存在于 settings 中
+    assert rdp_conn["settings"]["type"] == "rdp"
+    assert rdp_conn["settings"]["hostname"] == "192.168.20.30"
+    assert rdp_conn["settings"]["port"] == "3389"
+    assert rdp_conn["settings"]["username"] == "ops"
+    assert rdp_conn["settings"]["password"] == "rdpPass!"
+    assert rdp_conn["settings"]["session_id"] == f"device-{device_id}-rdp"
+
+    # 从设备侧旧入口签发 VNC 图形会话（指定凭据）
+    vnc_cred = next(c for c in creds if c["protocol"] == "vnc" and c["username"] == "ops")
+    vnc_session = client.post(
+        f"/api/v1/assets/devices/{device_id}/rdp-session", headers=headers,
+        json={"protocol": "vnc", "credential_id": vnc_cred["id"]},
+    )
+    assert vnc_session.status_code == 200, vnc_session.text
+    assert vnc_session.json()["protocol"] == "vnc"
+    assert vnc_session.json()["target"] == "192.168.20.30:5900"
+    vnc_conn = _decode_graphical_token(vnc_session.json()["token"], key_file)["connection"]
+    assert vnc_conn["type"] == "vnc"
+    assert vnc_conn["settings"]["type"] == "vnc"
+    assert vnc_conn["settings"]["port"] == "5900"
+    assert vnc_conn["settings"]["password"] == "vncPass!"
+    assert vnc_conn["settings"]["session_id"] == f"device-{device_id}-vnc"
+
+    # VNC 仅密码凭据（无用户名）可签发
+    vnc_only_session = client.post(
+        "/api/v1/remote/graphical-session", headers=headers,
+        json={"credential_id": vnc_only.json()["id"]},
+    )
+    assert vnc_only_session.status_code == 200, vnc_only_session.text
+    only_settings = _decode_graphical_token(vnc_only_session.json()["token"], key_file)["connection"]["settings"]
+    assert only_settings["username"] == ""
+    assert only_settings["password"] == "vncOnly!"
+
+    # VNC 临时登录：只填密码不填用户名即可签发，并支持自定义端口 5901
+    vnc_temp = client.post(
+        f"/api/v1/assets/devices/{device_id}/rdp-session", headers=headers,
+        json={"protocol": "vnc", "password": "TempVnc!", "port": 5901, "save_credentials": False},
+    )
+    assert vnc_temp.status_code == 200, vnc_temp.text
+    assert vnc_temp.json()["target"] == "192.168.20.30:5901"
+    temp_settings = _decode_graphical_token(vnc_temp.json()["token"], key_file)["connection"]["settings"]
+    assert temp_settings["username"] == ""
+    assert temp_settings["password"] == "TempVnc!"
+    assert temp_settings["port"] == "5901"
+
+    # 无已保存凭据的 VNC 设备：不填密码时明确提示必填密码
+    bare_device_id = _create_device(client, headers, "VNC无凭据设备", "192.168.20.31")
+    vnc_no_pass = client.post(
+        f"/api/v1/assets/devices/{bare_device_id}/rdp-session", headers=headers,
+        json={"protocol": "vnc", "save_credentials": False},
+    )
+    assert vnc_no_pass.status_code == 409
+    assert "VNC 密码" in vnc_no_pass.json()["message"]
+    # RDP 仍要求用户名
+    rdp_no_user = client.post(
+        f"/api/v1/assets/devices/{device_id}/rdp-session", headers=headers,
+        json={"protocol": "rdp", "password": "RdpPass!", "save_credentials": False},
+    )
+    assert rdp_no_user.status_code == 409
+    assert "用户名" in rdp_no_user.json()["message"]
+
+    # SSH 凭据不能用于 H5 图形会话
+    ssh_cred = _create_credential(client, headers, device_id, "普通SSH")
+    unsupported = client.post(
+        "/api/v1/remote/graphical-session", headers=headers,
+        json={"credential_id": ssh_cred["id"]},
+    )
+    assert unsupported.status_code == 409
+
+    # 查询设备已保存凭据信息按协议区分，并返回端口
+    rdp_info = client.get(
+        f"/api/v1/assets/devices/{device_id}/rdp-credential", headers=headers,
+        params={"protocol": "vnc"},
+    ).json()
+    assert rdp_info["credential_id"] in {vnc_cred["id"], vnc_only.json()["id"]}
+    assert rdp_info["credential_id"] != rdp_cred["id"]
+    assert rdp_info["port"] == 5900

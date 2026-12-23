@@ -142,14 +142,14 @@ export default function DeviceTerminalDrawer({
         return
       }
       const protocol = (targetCredential.protocol || 'ssh').toLowerCase()
-      if (protocol === 'rdp') {
+      if (['rdp', 'vnc'].includes(protocol)) {
         const rdp = await assetsApi.rdpSession(deviceId, {
-          username: targetCredential.username,
-          save_credentials: false,
+          protocol: protocol as 'rdp' | 'vnc',
+          credential_id: targetCredentialId,
         })
         setRdpSession(rdp)
         setSessionCredentialId(targetCredentialId)
-        onMetaChange?.({ protocol: 'rdp', sessionId: null })
+        onMetaChange?.({ protocol, sessionId: null })
         message.success(`已连接 ${rdp.target ?? deviceName ?? '设备'}`)
         return
       }
@@ -245,7 +245,7 @@ export default function DeviceTerminalDrawer({
           <Descriptions size="small" column={2} bordered style={{ padding: '12px 16px 0' }}>
             <Descriptions.Item label="设备">{deviceName ?? '-'}</Descriptions.Item>
             <Descriptions.Item label="会话">
-              H5 RDP <Tag color="success">已连接</Tag>
+              {(currentCredential?.protocol || 'rdp').toUpperCase()} H5 <Tag color="success">已连接</Tag>
             </Descriptions.Item>
             <Descriptions.Item label="用户名">{currentCredential?.username ?? '-'}</Descriptions.Item>
             <Descriptions.Item label="连接地址">{rdpSession.target ?? '-'}</Descriptions.Item>
@@ -339,17 +339,45 @@ export default function DeviceTerminalDrawer({
               <Form.Item name="protocol" label="连接协议" rules={[{ required: true }]}>
                 <Select
                   options={[
-                    { value: 'ssh', label: 'SSH（默认端口 22，推荐）' },
+                    { value: 'ssh', label: 'SSH（默认端口 22，在线 CLI）' },
                     { value: 'telnet', label: 'Telnet（默认端口 23，明文传输）' },
+                    { value: 'rdp', label: 'RDP（默认端口 3389，网页内远程桌面）' },
+                    { value: 'vnc', label: 'VNC（默认端口 5900，网页内远程桌面）' },
                   ]}
-                  onChange={(value: string) => form.setFieldsValue({ port: value === 'telnet' ? 23 : 22 })}
+                  onChange={(value: string) => form.setFieldsValue({
+                    port: { ssh: 22, telnet: 23, rdp: 3389, vnc: 5900 }[value] ?? 22,
+                  })}
                 />
               </Form.Item>
-              <Form.Item name="username" label="用户名" rules={[{ required: true, message: '请输入用户名' }]}>
-                <Input placeholder="admin" />
+              <Form.Item
+                name="username"
+                label="用户名（VNC 可留空）"
+                dependencies={['protocol']}
+                rules={[{
+                  validator: (_, value) => {
+                    if (form.getFieldValue('protocol') !== 'vnc' && !(value || '').trim()) {
+                      return Promise.reject(new Error('请输入用户名'))
+                    }
+                    return Promise.resolve()
+                  },
+                }]}
+              >
+                <Input placeholder="admin；VNC 通常无需用户名" />
               </Form.Item>
-              <Form.Item name="secret" label="密码" rules={[{ required: true, message: '请输入密码' }]}>
-                <Input.Password placeholder="仅以密文存储" />
+              <Form.Item
+                name="secret"
+                label="密码"
+                dependencies={['protocol']}
+                rules={[{
+                  validator: (_, value) => {
+                    if (form.getFieldValue('protocol') !== 'rdp' && !value) {
+                      return Promise.reject(new Error('请输入密码'))
+                    }
+                    return Promise.resolve()
+                  },
+                }]}
+              >
+                <Input.Password placeholder="仅以密文存储；VNC 必填，RDP 可留空" />
               </Form.Item>
               <Form.Item name="port" label="端口" rules={[{ required: true, message: '请输入端口' }]}>
                 <InputNumber min={1} max={65535} style={{ width: '100%' }} />
@@ -368,7 +396,7 @@ export default function DeviceTerminalDrawer({
                 onChange={setCredentialId}
                 options={credentials.map((item) => ({
                   value: item.id,
-                  label: `${item.name} · ${(item.protocol || 'ssh').toUpperCase()} ${item.username}@${item.device_name ?? '-'}:${item.port}`,
+                  label: `${item.name} · ${(item.protocol || 'ssh').toUpperCase()} ${item.username ? `${item.username}@` : ''}${item.device_name ?? '-'}:${item.port}`,
                   disabled: !item.enabled,
                 }))}
                 notFoundContent={<Empty description="暂无远程凭据" image={Empty.PRESENTED_IMAGE_SIMPLE} />}

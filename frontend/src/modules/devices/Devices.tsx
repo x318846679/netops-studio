@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from 'react'
-import { Alert, Button, Card, Checkbox, Dropdown, Input, message, Modal, Select, Space, Table, Tag, theme, Tooltip, Typography, Upload } from 'antd'
+import { Alert, Button, Card, Checkbox, Dropdown, Input, InputNumber, message, Modal, Select, Space, Table, Tag, theme, Tooltip, Typography, Upload } from 'antd'
 import type { MenuProps } from 'antd'
-import { PlusOutlined, ReloadOutlined, ImportOutlined, UploadOutlined, EditOutlined, DeleteOutlined, EyeOutlined, GlobalOutlined, DesktopOutlined, CloseOutlined } from '@ant-design/icons'
+import { PlusOutlined, ReloadOutlined, ImportOutlined, UploadOutlined, EditOutlined, DeleteOutlined, EyeOutlined, GlobalOutlined, DesktopOutlined, CloseOutlined, AppstoreOutlined } from '@ant-design/icons'
+import { useNavigate } from 'react-router-dom'
 import type { ColumnsType } from 'antd/es/table'
 import { assetsApi } from '@/api/assets'
 import { apiErrorMessage } from '@/api/client'
+import { remoteApi } from '@/api/remote'
 import type { Device, RdpSessionResult } from '@/types/assets'
+import type { Credential } from '@/types/remote'
 import { buildRdpFile, deviceWebUrl } from '@/types/assets'
 import { iconUrl } from '@/utils/iconUrl'
 import DeviceForm from './DeviceForm'
@@ -15,6 +18,7 @@ import AiAssistant from '@/components/AiAssistant'
 import RdpCanvas from './RdpCanvas'
 
 export default function Devices() {
+  const navigate = useNavigate()
   const { token } = theme.useToken()
   const [devices, setDevices] = useState<Device[]>([])
   const [total, setTotal] = useState(0)
@@ -27,6 +31,10 @@ export default function Devices() {
   const [detailId, setDetailId] = useState<number | null>(null)
   const [importOpen, setImportOpen] = useState(false)
   const [rdpCredentialTarget, setRdpCredentialTarget] = useState<Device | null>(null)
+  const [rdpProtocol, setRdpProtocol] = useState<'rdp' | 'vnc'>('rdp')
+  const [rdpPort, setRdpPort] = useState<number>(3389)
+  const [rdpCredentials, setRdpCredentials] = useState<Credential[]>([])
+  const [rdpCredentialId, setRdpCredentialId] = useState<number | null>(null)
   const [rdpUsername, setRdpUsername] = useState('')
   const [rdpPassword, setRdpPassword] = useState('')
   const [rdpHasSavedPassword, setRdpHasSavedPassword] = useState(false)
@@ -122,19 +130,31 @@ export default function Devices() {
     } catch (e) { message.error(apiErrorMessage(e)) }
   }
 
-  const openRdpH5 = async (device: Device) => {
+  const openRdpH5 = async (device: Device, protocol: 'rdp' | 'vnc' = 'rdp') => {
     if (!device.management_ip?.trim()) {
       message.warning('请先在设备表单填写管理 IP')
       return
     }
-    setRdpUsername(device.rdp_username ?? '')
+    setRdpProtocol(protocol)
+    setRdpCredentialTarget(device)
+    setRdpPort(protocol === 'vnc' ? 5900 : (device.rdp_port ?? 3389))
+    setRdpUsername(protocol === 'rdp' ? (device.rdp_username ?? '') : '')
     setRdpPassword('')
     setRdpHasSavedPassword(false)
     setRdpSaveCredentials(true)
-    setRdpCredentialTarget(device)
+    setRdpCredentials([])
+    setRdpCredentialId(null)
     try {
-      const saved = await assetsApi.rdpCredential(device.id)
+      const [saved, all] = await Promise.all([
+        assetsApi.rdpCredential(device.id, protocol),
+        remoteApi.credentials(device.id),
+      ])
+      const matched = all.filter((row) => (row.protocol || 'ssh').toLowerCase() === protocol && row.enabled)
+      setRdpCredentials(matched)
+      const preferred = matched.find((row) => row.id === saved.credential_id) ?? matched[0] ?? null
+      setRdpCredentialId(preferred?.id ?? null)
       if (saved.username) setRdpUsername(saved.username)
+      setRdpPort(saved.port ?? preferred?.port ?? (protocol === 'vnc' ? 5900 : (device.rdp_port ?? 3389)))
       setRdpHasSavedPassword(saved.has_password)
     } catch {
       // 读取已保存凭据失败不阻塞手动输入
@@ -143,14 +163,26 @@ export default function Devices() {
 
   const startRdpH5 = async () => {
     if (!rdpCredentialTarget) return
-    if (!rdpUsername.trim() || (!rdpPassword && !rdpHasSavedPassword)) {
-      message.warning(rdpHasSavedPassword ? '请填写远程桌面的用户名' : '请填写远程桌面的用户名和密码')
+    if (rdpProtocol === 'rdp') {
+      if (!rdpUsername.trim() || (!rdpPassword && !rdpHasSavedPassword)) {
+        message.warning(rdpHasSavedPassword ? '请填写远程桌面的用户名' : '请填写远程桌面的用户名和密码')
+        return
+      }
+    } else if (!rdpPassword && !rdpHasSavedPassword) {
+      message.warning('请填写 VNC 密码（VNC 无需账号）')
       return
     }
+    const port = rdpPort || (rdpProtocol === 'vnc' ? 5900 : (rdpCredentialTarget.rdp_port ?? 3389))
+    const selected = rdpCredentials.find((row) => row.id === rdpCredentialId)
+    const useCredentialId = !!(selected && !rdpPassword
+      && (!rdpUsername.trim() || rdpUsername.trim() === selected.username))
     setRdpBusy(true)
     try {
       const session = await assetsApi.rdpSession(rdpCredentialTarget.id, {
-        username: rdpUsername.trim(),
+        protocol: rdpProtocol,
+        port,
+        ...(useCredentialId && rdpCredentialId != null ? { credential_id: rdpCredentialId } : {}),
+        ...(!useCredentialId && rdpUsername.trim() ? { username: rdpUsername.trim() } : {}),
         ...(rdpPassword ? { password: rdpPassword } : {}),
         save_credentials: rdpSaveCredentials,
       })
@@ -173,12 +205,14 @@ export default function Devices() {
   const rdpMenu = (device: Device): MenuProps => ({
     items: [
       { key: 'h5', label: '网页内 RDP（H5）' },
+      { key: 'vnc', label: '网页内 VNC（H5）' },
       { type: 'divider' },
       { key: 'launch', label: 'RDP 直连（本机弹出远程桌面）' },
       { key: 'download', label: '下载 .rdp 连接文件' },
     ],
     onClick: ({ key }) => {
-      if (key === 'h5') void openRdpH5(device)
+      if (key === 'h5') void openRdpH5(device, 'rdp')
+      if (key === 'vnc') void openRdpH5(device, 'vnc')
       if (key === 'launch') void launchRdp(device)
       if (key === 'download') downloadRdp(device)
     },
@@ -208,8 +242,8 @@ export default function Devices() {
             <Button type="link" size="small" icon={<GlobalOutlined />} onClick={() => openWebManagement(r)}>Web</Button>
           </Tooltip>
           <Dropdown menu={rdpMenu(r)} trigger={['click']}>
-            <Tooltip title="远程桌面：网页内、本机直连或下载连接文件">
-              <Button type="link" size="small" icon={<DesktopOutlined />}>RDP</Button>
+            <Tooltip title="远程桌面：网页内 RDP / VNC、本机直连或下载连接文件（凭据在远程运维模块统一管理）">
+              <Button type="link" size="small" icon={<DesktopOutlined />}>远程桌面</Button>
             </Tooltip>
           </Dropdown>
           <Button type="link" size="small" danger icon={<DeleteOutlined />} onClick={() => doDelete(r)}>删除</Button>
@@ -252,6 +286,7 @@ export default function Devices() {
           <Upload accept=".svg,.png,.jpg,.jpeg,.gif,.webp" showUploadList={false} beforeUpload={doUploadIcon}>
             <Button icon={<UploadOutlined />}>上传图标</Button>
           </Upload>
+          <Button icon={<AppstoreOutlined />} onClick={() => navigate('/icons')}>图标管理</Button>
           <Button type="primary" icon={<PlusOutlined />} onClick={() => { setEditing(null); setFormOpen(true) }}>新建设备</Button>
         </Space>
         <Table
@@ -283,19 +318,63 @@ export default function Devices() {
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
-          message={`目标：${rdpCredentialTarget?.management_ip ?? ''}:${rdpCredentialTarget?.rdp_port ?? 3389}`}
-          description={rdpHasSavedPassword
-            ? '该设备已保存 RDP 账号密码（后端加密存储）。密码留空可直接连接；输入新密码会覆盖保存。'
-            : '账号密码由后端加密保存并生成一次性票据，浏览器不保存密码明文。'}
+          message={`目标：${rdpCredentialTarget?.management_ip ?? ''}:${rdpPort}`}
+          description={rdpProtocol === 'vnc'
+            ? 'VNC 通常只需密码、无需账号；默认端口 5900，如设备使用 5901 等端口请直接修改。凭据统一在「远程运维」模块加密管理。'
+            : '凭据统一在「远程运维」模块管理；此处可使用已保存凭据，或临时输入账号密码（勾选后由远程运维模块加密保存），浏览器拿不到密码明文。'}
         />
+        <Space.Compact style={{ width: '100%', marginBottom: 12 }}>
+          <Select
+            style={{ width: '68%' }}
+            value={rdpProtocol}
+            onChange={(value: 'rdp' | 'vnc') => {
+              if (rdpCredentialTarget) void openRdpH5(rdpCredentialTarget, value)
+            }}
+            options={[
+              { value: 'rdp', label: 'RDP（远程桌面协议）' },
+              { value: 'vnc', label: 'VNC（RFB 远程桌面）' },
+            ]}
+          />
+          <InputNumber
+            min={1}
+            max={65535}
+            value={rdpPort}
+            onChange={(value) => setRdpPort(Number(value) || (rdpProtocol === 'vnc' ? 5900 : 3389))}
+            style={{ width: '32%' }}
+            title="连接端口（VNC 默认 5900，RDP 默认 3389）"
+          />
+        </Space.Compact>
+        {rdpCredentials.length > 0 && (
+          <Select
+            allowClear
+            style={{ width: '100%', marginBottom: 12 }}
+            placeholder="选择远程运维模块中已保存的凭据"
+            value={rdpCredentialId ?? undefined}
+            onChange={(value) => {
+              setRdpCredentialId(value ?? null)
+              const chosen = rdpCredentials.find((row) => row.id === value)
+              if (chosen) {
+                setRdpUsername(chosen.username)
+                setRdpPort(chosen.port)
+                setRdpHasSavedPassword(chosen.has_secret)
+              }
+            }}
+            options={rdpCredentials.map((row) => ({
+              value: row.id,
+              label: `${row.name} · ${row.username ? `${row.username}@` : ''}${row.port}`,
+            }))}
+          />
+        )}
         <Input
-          placeholder="远程桌面用户名"
+          placeholder={rdpProtocol === 'vnc' ? '用户名（VNC 可留空）' : '远程桌面用户名'}
           value={rdpUsername}
           onChange={(e) => setRdpUsername(e.target.value)}
           style={{ marginBottom: 12 }}
         />
         <Input.Password
-          placeholder={rdpHasSavedPassword ? '已保存密码（留空即可直接连接）' : '远程桌面密码'}
+          placeholder={rdpHasSavedPassword
+            ? '已保存密码（留空即可直接连接）'
+            : rdpProtocol === 'vnc' ? 'VNC 密码（必填）' : '远程桌面密码'}
           value={rdpPassword}
           onChange={(e) => setRdpPassword(e.target.value)}
           onPressEnter={() => void startRdpH5()}
@@ -306,7 +385,7 @@ export default function Devices() {
             checked={rdpSaveCredentials}
             onChange={(e) => setRdpSaveCredentials(e.target.checked)}
           >
-            永久保存账号密码（后端加密存储）
+            永久保存账号密码到远程运维模块（后端加密存储）
           </Checkbox>
         </div>
       </Modal>

@@ -35,3 +35,11 @@ export interface CommandResult {
   exit_code: number
   duration_ms: number
 }
+
+/** H5 图形会话（RDP / VNC）：由后端签发加密票据与网关地址 */
+export interface GraphicalSessionResult {
+  token: string
+  ws_url: string
+  target: string
+  protocol: string
+}

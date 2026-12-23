@@ -21,6 +21,8 @@ from app.schemas.topology import (
     NodeUpdate,
     SaveResult,
     TopologyCreate,
+    TopologyGenerateIn,
+    TopologyGenerateOut,
     TopologyOut,
     TopologySnapshot,
     TopologyUpdate,
@@ -33,7 +35,7 @@ from app.schemas.topology_analysis import (
     ApplyResultOut,
     TopologyAnalysisOut,
 )
-from app.services import ai_service, interface_service, topology_analysis, topology_apply, topology_service
+from app.services import ai_service, interface_service, topology_ai, topology_analysis, topology_apply, topology_service
 
 router = APIRouter(prefix="/topology", tags=["网络拓扑"])
 
@@ -429,3 +431,36 @@ def apply_topology_analysis(
                target_type="topology", target_id=topo_id, after=result)
     db.commit()
     return ApplyResultOut(**result)
+
+
+# ---------- AI 生成演示拓扑 ----------
+
+@router.post(
+    "/{topo_id}/ai-generate",
+    response_model=TopologyGenerateOut,
+    summary="按自然语言描述自动绘制演示拓扑（AI 优先，规则降级）",
+)
+def ai_generate_topology(
+    topo_id: int,
+    payload: TopologyGenerateIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("topology:write")),
+) -> TopologyGenerateOut:
+    result = topology_ai.generate_topology(
+        db, user, topo_id, payload.description,
+        apply=payload.apply, replace=payload.replace,
+    )
+    log_action(
+        db, "topology.ai.generate", user_id=user.id, username=user.username,
+        target_type="topology", target_id=topo_id,
+        after={
+            "source": result.source,
+            "model": result.model,
+            "description": payload.description[:200],
+            "created_nodes": result.created_nodes,
+            "created_edges": result.created_edges,
+            "replace": payload.replace,
+        },
+    )
+    db.commit()
+    return result

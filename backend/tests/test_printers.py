@@ -706,14 +706,16 @@ def _ipp_response(jobs: list[list[tuple[int, str, bytes]]], status: int = 0) -> 
 
 
 def test_ipp_get_jobs_request():
-    """IPP Get-Jobs 请求构造：操作码、printer-uri、which-jobs 正确。"""
+    """IPP Get-Jobs 请求构造：报文与 pyipp/RFC 8011 对齐。"""
     import struct
     body = printer_ipp.build_get_jobs_request("ipp://192.0.2.80:631/ipp/print", request_id=7)
-    assert body[:2] == b"\x01\x01"
-    assert struct.unpack(">H", body[2:4])[0] == 0x0002
+    assert body[:2] == b"\x02\x00"  # IPP 2.0
+    assert struct.unpack(">H", body[2:4])[0] == 0x000A  # Get-Jobs（0x0002 是 Print-Job）
     assert struct.unpack(">I", body[4:8])[0] == 7
     assert b"printer-uri" in body and b"ipp://192.0.2.80:631/ipp/print" in body
+    assert b"requesting-user-name" in body
     assert b"which-jobs" in body and b"not-completed" in body
+    assert b"\x48\x00\x1battributes-natural-language\x00\x05en-US" in body  # 0x48 naturalLanguage
     assert body[-1] == 0x03
 
 
@@ -781,3 +783,93 @@ def test_queue_endpoint(client: TestClient, monkeypatch):
         assert resp2.json()["jobs"] == []
     finally:
         assert client.delete(f"/api/v1/printers/{pid}", headers=headers).status_code == 200
+
+
+def _ipp_response_full(status: int = 0, operation=None, printer=None, jobs=None) -> bytes:
+    """构造含 operation / printer / job 组的完整 IPP 响应。"""
+    import struct
+    body = bytearray(b"\x01\x01" + struct.pack(">H", status) + struct.pack(">I", 1))
+    for group_tag, attrs in ((0x01, operation), (0x04, printer)):
+        if attrs:
+            body.append(group_tag)
+            for tag, name, value in attrs:
+                body += _ipp_attr(tag, name, value)
+    for job_attrs in (jobs or []):
+        body.append(0x02)
+        for tag, name, value in job_attrs:
+            body += _ipp_attr(tag, name, value)
+    body.append(0x03)
+    return bytes(body)
+
+
+def test_ipp_request_matches_pyipp_format():
+    """请求格式与 pyipp 对齐：无 limit、带 requested-attributes，另有 Get-Printer-Attributes。"""
+    import struct
+    uri = "ipp://192.168.19.222:631/ipp/print"
+    jobs_body = printer_ipp.build_get_jobs_request(uri, request_id=3)
+    assert struct.unpack(">H", jobs_body[2:4])[0] == 0x000A
+    assert b"limit" not in jobs_body
+    assert b"requested-attributes" in jobs_body
+    assert b"job-impressions-completed" in jobs_body
+    assert b"which-jobs" in jobs_body and b"not-completed" in jobs_body
+    assert jobs_body[-1] == 0x03
+
+    minimal = printer_ipp.build_get_jobs_request(uri, minimal=True)
+    assert b"requested-attributes" not in minimal and b"which-jobs" in minimal
+
+    pa_body = printer_ipp.build_get_printer_attributes_request(uri, request_id=4)
+    assert struct.unpack(">H", pa_body[2:4])[0] == 0x000B
+    assert b"printer-state" in pa_body and b"queued-job-count" in pa_body
+    assert b"printer-state-message" not in pa_body  # 部分固件不支持
+
+
+def test_ipp_printer_attributes_and_fallback(monkeypatch):
+    """解析 Get-Printer-Attributes 状态；带 requested-attributes 被拒时回退最简请求。"""
+    import struct
+    printer_attrs = [
+        (0x42, "printer-name", "总部打印机".encode("utf-8")),
+        (0x23, "printer-state", struct.pack(">I", 4)),
+        (0x44, "printer-state-reasons", b"none"),
+        (0x21, "queued-job-count", struct.pack(">I", 2)),
+        (0x22, "printer-is-accepting-jobs", b"\x01"),
+    ]
+    pa_resp = _ipp_response_full(printer=printer_attrs)
+    parsed = printer_ipp.parse_printer_attributes_response(pa_resp)
+    assert parsed["status"] == 0
+    info = printer_ipp._format_printer(parsed["printer"])
+    assert info["printer_name"] == "总部打印机"
+    assert info["printer_state"] == 4
+    assert info["printer_state_text"] == "打印中"
+    assert info["queued_count"] == 2
+    assert info["accepting_jobs"] is True
+    assert info["warnings"] == ""
+
+    # 作业使用 job-impressions-completed 作为已打印页数
+    job_attrs = [
+        (0x21, "job-id", struct.pack(">I", 11)),
+        (0x42, "job-name", b"report.pdf"),
+        (0x23, "job-state", struct.pack(">I", 5)),
+        (0x21, "job-impressions-completed", struct.pack(">I", 7)),
+    ]
+    jobs_resp = _ipp_response_full(jobs=[job_attrs])
+    j = printer_ipp._format_job(printer_ipp.parse_get_jobs_response(jobs_resp)["jobs"][0])
+    assert j["pages"] == 7 and j["state"] == "打印中"
+
+    # 带 requested-attributes -> 0x0401 bad-request；回退最简请求成功
+    calls = []
+
+    def fake_request(ip, port, path, body, timeout):
+        calls.append(body)
+        if b"requested-attributes" in body and b"printer-state" not in body:
+            return _ipp_response_full(status=0x0401)
+        if b"printer-state" in body:
+            return pa_resp
+        return jobs_resp
+
+    monkeypatch.setattr(printer_ipp, "_ipp_request", fake_request)
+    result = printer_ipp.get_jobs("192.168.19.222")
+    assert result["supported"] is True
+    assert len(result["jobs"]) == 1
+    assert result["printer"]["printer_name"] == "总部打印机"
+    assert result["printer"]["queued_count"] == 2
+    assert len(calls) >= 3  # Get-Printer-Attributes + 带属性 Get-Jobs + 最简 Get-Jobs

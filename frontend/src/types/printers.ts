@@ -40,12 +40,22 @@ export interface PrinterJob {
   created_at: string | null
 }
 
+export interface PrinterState {
+  printer_name: string
+  printer_state: number | null
+  printer_state_text: string | null
+  queued_count: number | null
+  accepting_jobs: boolean | null
+  warnings: string
+}
+
 export interface PrinterQueue {
   printer_id: number
   supported: boolean
   message: string
   endpoint: string | null
   jobs: PrinterJob[]
+  printer: PrinterState
   queried_at: string
 }
 

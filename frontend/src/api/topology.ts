@@ -1,7 +1,7 @@
 import { api, SSH_TIMEOUT } from './client'
 import type {
   AnalysisApplyResult, AnalysisDeviceOption, TopoEdge, TopoNode, Topology, TopologyAnalysis,
-  TopologySnapshot, TopologyVersion,
+  TopologyGeneratePayload, TopologyGenerateResult, TopologySnapshot, TopologyVersion,
 } from '@/types/topology'
 
 export const topologyApi = {
@@ -59,4 +59,9 @@ export const topologyApi = {
     device_ids?: number[]
   }) => api.post<AnalysisApplyResult>(`/topology/${topoId}/analysis/apply`, payload)
     .then((r) => r.data),
+
+  /** 按自然语言描述自动绘制演示拓扑（AI 优先，规则降级） */
+  aiGenerate: (topoId: number, payload: TopologyGeneratePayload) =>
+    api.post<TopologyGenerateResult>(`/topology/${topoId}/ai-generate`, payload, { timeout: SSH_TIMEOUT })
+      .then((r) => r.data),
 }

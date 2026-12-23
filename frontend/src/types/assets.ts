@@ -222,10 +222,17 @@ export function buildRdpFile(
   return `${lines.join('\r\n')}\r\n`
 }
 
-/** 发起网页内 RDP（H5）会话请求 */
+/** 发起网页内图形会话（RDP / VNC，H5）请求 */
 export interface RdpSessionPayload {
-  username: string
-  /** 留空时使用后端已保存的 RDP 密码 */
+  /** H5 图形会话协议，默认 RDP */
+  protocol?: 'rdp' | 'vnc'
+  /** 指定远程运维模块中的凭据 ID */
+  credential_id?: number
+  /** 连接端口（VNC 可为 5900/5901 等；留空时用凭据端口或协议默认端口） */
+  port?: number
+  /** 临时登录用户名（留空时按凭据或已保存账号解析） */
+  username?: string
+  /** 留空时使用后端已保存的密码 */
   password?: string
   /** 本次提供密码时是否永久保存（默认保存） */
   save_credentials?: boolean
@@ -234,17 +241,19 @@ export interface RdpSessionPayload {
   dpi?: number
 }
 
-/** H5 RDP 会话：加密 token 与网关 WebSocket 地址 */
+/** H5 图形会话：加密 token 与网关 WebSocket 地址 */
 export interface RdpSessionResult {
   token: string
   ws_url: string
   target: string
+  protocol?: string
 }
 
 /** 已保存的 RDP 账号信息（不含密码明文） */
 export interface RdpCredentialInfo {
   credential_id: number | null
   username: string | null
+  port?: number | null
   has_password: boolean
   updated_at?: string | null
 }

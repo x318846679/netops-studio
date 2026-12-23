@@ -4,7 +4,7 @@
   "description": "NetOps Studio 纯 Node H5 RDP 网关",
   "main": "server.js",
   "scripts": {
-    "test": "node --test pure-node-guacd.test.js"
+    "test": "node --test pure-node-guacd.test.js vnc-client.test.js cliprdr-files.test.js"
   },
   "keywords": [],
   "author": "",

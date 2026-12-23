@@ -38,6 +38,7 @@ from app.schemas.assets import (
     DeviceCreate,
     DeviceDeleteCheck,
     DeviceUpdate,
+    IconUpdate,
     InterfaceCreate,
     InterfaceUpdate,
     SiteDeleteCheck,
@@ -52,6 +53,40 @@ def list_icons(db: Session, category: str | None = None) -> list[IconRegistry]:
     if category:
         query = query.where(IconRegistry.category == category)
     return list(db.scalars(query.order_by(IconRegistry.category, IconRegistry.icon_id)))
+
+
+def update_icon(db: Session, icon_id: int, payload: IconUpdate) -> IconRegistry:
+    """更新图标属性：支持把单个图标转移到新分类，或修改中文名/设备类型/启用状态。"""
+    icon = db.get(IconRegistry, icon_id)
+    if icon is None:
+        raise NotFoundError(f"图标不存在：{icon_id}")
+    data = payload.model_dump(exclude_unset=True)
+    if "category" in data:
+        category = (data["category"] or "").strip()
+        if not category:
+            raise ConflictError("图标分类不能为空")
+        data["category"] = category
+    if "name_zh" in data and data["name_zh"] is not None:
+        data["name_zh"] = data["name_zh"].strip() or None
+    if "device_type" in data and data["device_type"] is not None:
+        data["device_type"] = data["device_type"].strip() or None
+    for key, value in data.items():
+        setattr(icon, key, value)
+    db.flush()
+    return icon
+
+
+def move_icons_category(db: Session, icon_ids: list[int], category: str) -> int:
+    """批量转移图标分类；只更新存在的图标，返回实际更新数量。"""
+    target = (category or "").strip()
+    if not target:
+        raise ConflictError("目标分类不能为空")
+    ids = list(dict.fromkeys(icon_ids))
+    icons = list(db.scalars(select(IconRegistry).where(IconRegistry.id.in_(ids))))
+    for icon in icons:
+        icon.category = target
+    db.flush()
+    return len(icons)
 
 
 def import_icons_from_registry(db: Session) -> dict[str, int]:

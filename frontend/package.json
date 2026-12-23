@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "node --test src/types/tasks.test.ts src/modules/floorplans/handles.test.ts",
+    "test": "node --test src/types/tasks.test.ts src/modules/floorplans/handles.test.ts src/modules/topology/topologyDesign.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

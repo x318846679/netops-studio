@@ -20,7 +20,10 @@ from app.schemas.assets import (
     DeviceOut,
     DeviceUpdate,
     IconImportResult,
+    IconMoveRequest,
+    IconMoveResult,
     IconOut,
+    IconUpdate,
     ImportColumn,
     ImportPreview,
     ImportPreviewRow,
@@ -90,6 +93,36 @@ def upload_icon(
     db.commit()
     db.refresh(icon)
     return IconOut.model_validate(icon)
+
+
+@router.put("/icons/{icon_id}", response_model=IconOut, summary="更新图标属性/转移分类")
+def update_icon(
+    icon_id: int,
+    payload: IconUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("device:write")),
+) -> IconOut:
+    icon = asset_service.update_icon(db, icon_id, payload)
+    log_action(db, "icon.update", user_id=user.id, username=user.username,
+               target_type="icon_registry", target_id=icon.id,
+               after=payload.model_dump(exclude_unset=True))
+    db.commit()
+    db.refresh(icon)
+    return IconOut.model_validate(icon)
+
+
+@router.post("/icons/move-category", response_model=IconMoveResult, summary="批量转移图标分类")
+def move_icons_category(
+    payload: IconMoveRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("device:write")),
+) -> IconMoveResult:
+    updated = asset_service.move_icons_category(db, payload.icon_ids, payload.category)
+    log_action(db, "icon.move_category", user_id=user.id, username=user.username,
+               target_type="icon_registry",
+               after={"count": updated, "category": payload.category, "icon_ids": payload.icon_ids})
+    db.commit()
+    return IconMoveResult(updated=updated, category=payload.category.strip())
 
 
 # ---------- 站点 ----------
@@ -395,16 +428,17 @@ def launch_rdp(
 
 
 @router.get("/devices/{device_id}/rdp-credential", response_model=RdpCredentialOut,
-            summary="查询设备已保存的 RDP 账号信息（不含密码）")
+            summary="查询设备已保存的图形会话账号信息（不含密码）")
 def get_rdp_credential(
     device_id: int,
+    protocol: str = Query("rdp", pattern="^(rdp|vnc)$"),
     db: Session = Depends(get_db),
     _user: User = Depends(get_current_user),
 ) -> RdpCredentialOut:
-    return RdpCredentialOut(**rdp_gateway_service.get_rdp_credential_info(db, device_id))
+    return RdpCredentialOut(**rdp_gateway_service.get_rdp_credential_info(db, device_id, protocol))
 
 
-@router.post("/devices/{device_id}/rdp-session", summary="发起网页内远程桌面（H5，经 guacamole 网关）")
+@router.post("/devices/{device_id}/rdp-session", summary="发起网页内远程桌面（RDP / VNC，H5 网关）")
 def create_rdp_session(
     device_id: int,
     payload: RdpSessionCreate,
@@ -415,10 +449,13 @@ def create_rdp_session(
         db, device_id, payload.username, payload.password,
         width=payload.width, height=payload.height, dpi=payload.dpi,
         save_credentials=payload.save_credentials,
+        protocol=payload.protocol, credential_id=payload.credential_id,
+        port=payload.port,
     )
     log_action(db, "device.rdp_session", user_id=user.id, username=user.username,
                target_type="device", target_id=device_id,
-               after={"target": result["target"], "save_credentials": payload.save_credentials})
+               after={"target": result["target"], "protocol": result["protocol"],
+                      "save_credentials": payload.save_credentials})
     db.commit()
     return RdpSessionOut(**result)
 

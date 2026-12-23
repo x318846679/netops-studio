@@ -1,5 +1,5 @@
 import { api, SSH_TIMEOUT, tokenStore } from './client'
-import type { CommandResult, Credential, RemoteSession } from '@/types/remote'
+import type { CommandResult, Credential, GraphicalSessionResult, RemoteSession } from '@/types/remote'
 
 export const remoteApi = {
   credentials: (deviceId?: number) =>
@@ -9,6 +9,12 @@ export const remoteApi = {
   updateCredential: (id: number, data: Record<string, unknown>) =>
     api.put<Credential>(`/remote/credentials/${id}`, data).then((r) => r.data),
   deleteCredential: (id: number) => api.delete(`/remote/credentials/${id}`).then((r) => r.data),
+  /** 使用远程运维凭据发起 RDP / VNC 图形会话（H5 网关） */
+  graphicalSession: (credentialId: number, size?: { width?: number; height?: number; dpi?: number }) =>
+    api.post<GraphicalSessionResult>('/remote/graphical-session', {
+      credential_id: credentialId,
+      ...size,
+    }).then((r) => r.data),
 
   sessions: () => api.get<RemoteSession[]>('/remote/sessions').then((r) => r.data),
   openSession: (credentialId: number, host?: string) =>

@@ -3,18 +3,25 @@ import { useSearchParams } from 'react-router-dom'
 import {
   Alert, Button, Card, Col, Empty, Form, Input, List, Modal, Popconfirm, Row, Select, Space, Tabs, Tag, Typography, message,
 } from 'antd'
-import { CodeOutlined, DeleteOutlined, LinkOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons'
+import {
+  CodeOutlined, DeleteOutlined, DesktopOutlined, LinkOutlined, PlusOutlined, ReloadOutlined,
+} from '@ant-design/icons'
 import { assetsApi } from '@/api/assets'
 import { apiErrorMessage } from '@/api/client'
 import { remoteApi } from '@/api/remote'
 import type { Device } from '@/types/assets'
-import type { Credential, RemoteSession } from '@/types/remote'
+import type { Credential, GraphicalSessionResult, RemoteSession } from '@/types/remote'
 import AiAssistant from '@/components/AiAssistant'
+import RdpCanvas from '@/modules/devices/RdpCanvas'
 import CliConsole from './CliConsole'
 
 const STATUS_COLOR: Record<string, string> = {
   active: 'success', connecting: 'processing', stale: 'warning', disconnected: 'default',
 }
+const PROTOCOL_PORTS: Record<string, number> = { ssh: 22, telnet: 23, rdp: 3389, vnc: 5900 }
+const isGraphical = (protocol?: string | null) => ['rdp', 'vnc'].includes((protocol || 'ssh').toLowerCase())
+const credentialTarget = (item: Credential) =>
+  `${item.username ? `${item.username}@` : ''}${item.device_name ?? '-'}:${item.port}`
 
 /** 未选择设备时展示全部会话；选择设备后才收敛到该设备，避免新建会话“消失” */
 function visibleSessions(rows: RemoteSession[], deviceId: number | null): RemoteSession[] {
@@ -38,6 +45,8 @@ export default function Remote() {
   const [command, setCommand] = useState('')
   const [commandOutput, setCommandOutput] = useState('执行结果将显示在这里。')
   const [busy, setBusy] = useState(false)
+  const [graphicalSession, setGraphicalSession] = useState<GraphicalSessionResult | null>(null)
+  const [graphicalMaximized, setGraphicalMaximized] = useState(false)
   const [form] = Form.useForm()
 
   const loadDevices = useCallback(() => {
@@ -50,8 +59,7 @@ export default function Remote() {
     remoteApi.credentials(deviceId ?? undefined)
       .then((rows) => {
         setCredentials(rows)
-        const cliRows = rows.filter((row) => (row.protocol || 'ssh').toLowerCase() !== 'rdp')
-        setCredentialId((current) => cliRows.some((row) => row.id === current) ? current : (cliRows[0]?.id ?? null))
+        setCredentialId((current) => rows.some((row) => row.id === current) ? current : (rows[0]?.id ?? null))
       })
       .catch((e) => message.error(apiErrorMessage(e)))
   }, [deviceId])
@@ -107,11 +115,32 @@ export default function Remote() {
     }
   }
 
-  const connect = async () => {
-    if (!credentialId) return
+  const openGraphical = async (credential: Credential) => {
+    if (!credential.enabled) {
+      message.warning('该凭据已禁用，请先启用')
+      return
+    }
     setBusy(true)
     try {
-      const session = await remoteApi.openSession(credentialId, host.trim() || undefined)
+      const session = await remoteApi.graphicalSession(credential.id)
+      setGraphicalMaximized(false)
+      setGraphicalSession(session)
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const connect = async () => {
+    if (!currentCredential) return
+    if (isGraphical(currentCredential.protocol)) {
+      await openGraphical(currentCredential)
+      return
+    }
+    setBusy(true)
+    try {
+      const session = await remoteApi.openSession(currentCredential.id, host.trim() || undefined)
       message.success(`已连接 ${session.remote_addr ?? '设备'}`)
       setSessionId(session.id)
       loadSessions()
@@ -201,9 +230,10 @@ export default function Remote() {
               placeholder="选择远程凭据"
               value={credentialId ?? undefined}
               onChange={(value) => setCredentialId(value ?? null)}
-              options={credentials.filter((item) => (item.protocol || 'ssh').toLowerCase() !== 'rdp').map((item) => ({
+              options={credentials.map((item) => ({
                 value: item.id,
-                label: `${item.name} · ${(item.protocol || 'ssh').toUpperCase()} ${item.username}@${item.device_name ?? '-'}:${item.port}`,
+                label: `${item.name} · ${(item.protocol || 'ssh').toUpperCase()} ${credentialTarget(item)}`,
+                disabled: !item.enabled,
               }))}
               notFoundContent={<Empty description="暂无远程凭据" image={Empty.PRESENTED_IMAGE_SIMPLE} />}
             />
@@ -211,10 +241,19 @@ export default function Remote() {
               placeholder={`连接地址（可选，默认 ${currentDevice?.management_ip ?? '设备管理 IP'}）`}
               value={host}
               onChange={(event) => setHost(event.target.value)}
+              disabled={isGraphical(currentCredential?.protocol)}
             />
             <Space>
               <Button icon={<PlusOutlined />} disabled={!deviceId} onClick={() => setModalOpen(true)}>新建凭据</Button>
-              <Button type="primary" icon={<LinkOutlined />} loading={busy} disabled={!credentialId} onClick={connect}>建立会话</Button>
+              <Button
+                type="primary"
+                icon={isGraphical(currentCredential?.protocol) ? <DesktopOutlined /> : <LinkOutlined />}
+                loading={busy}
+                disabled={!currentCredential || !currentCredential.enabled}
+                onClick={connect}
+              >
+                {isGraphical(currentCredential?.protocol) ? '打开远程桌面' : '建立会话'}
+              </Button>
             </Space>
           </Space>
         </Card>
@@ -307,11 +346,25 @@ export default function Remote() {
             locale={{ emptyText: <Empty description="暂无远程凭据" image={Empty.PRESENTED_IMAGE_SIMPLE} /> }}
             renderItem={(item) => (
               <List.Item
-                actions={[<Button key="delete" type="link" danger icon={<DeleteOutlined />} onClick={() => removeCredential(item)} />]}
+                actions={[
+                  ...(isGraphical(item.protocol) ? [
+                    <Button
+                      key="desktop"
+                      type="link"
+                      icon={<DesktopOutlined />}
+                      loading={busy}
+                      disabled={!item.enabled}
+                      onClick={() => void openGraphical(item)}
+                    >
+                      {(item.protocol || 'rdp').toUpperCase()} 桌面
+                    </Button>,
+                  ] : []),
+                  <Button key="delete" type="link" danger icon={<DeleteOutlined />} onClick={() => removeCredential(item)} />,
+                ]}
               >
                 <List.Item.Meta
                   title={<Space><Typography.Text strong>{item.name}</Typography.Text>{!item.enabled && <Tag>已禁用</Tag>}</Space>}
-                  description={`${(item.protocol || 'ssh').toUpperCase()} · ${item.username}@${item.device_name ?? '-'}:${item.port} · 优先级 ${item.priority} · ${item.key_source}`}
+                  description={`${(item.protocol || 'ssh').toUpperCase()} · ${credentialTarget(item)} · 优先级 ${item.priority} · ${item.key_source}`}
                 />
               </List.Item>
             )}
@@ -347,7 +400,7 @@ export default function Remote() {
           type="info"
           showIcon
           style={{ marginBottom: 16 }}
-          message="在线 CLI 通过 SSH / Telnet 交互式 shell 直连设备；凭据密码使用 AES-GCM 加密后存入数据库，Windows 主密钥由 DPAPI 保护。"
+          message="SSH / Telnet 凭据用于在线 CLI，RDP / VNC 凭据用于网页内图形远程桌面；所有凭据密码统一在此加密管理（AES-GCM，Windows 主密钥由 DPAPI 保护），不返回明文。"
         />
         <Tabs
           defaultActiveKey="cli"
@@ -364,17 +417,72 @@ export default function Remote() {
           <Form.Item name="protocol" label="连接协议" rules={[{ required: true }]}>
             <Select
               options={[
-                { value: 'ssh', label: 'SSH（默认端口 22，推荐）' },
+                { value: 'ssh', label: 'SSH（默认端口 22，在线 CLI）' },
                 { value: 'telnet', label: 'Telnet（默认端口 23，明文传输）' },
+                { value: 'rdp', label: 'RDP（默认端口 3389，网页内远程桌面）' },
+                { value: 'vnc', label: 'VNC（默认端口 5900，网页内远程桌面）' },
               ]}
-              onChange={(value: string) => form.setFieldsValue({ port: value === 'telnet' ? 23 : 22 })}
+              onChange={(value: string) => form.setFieldsValue({ port: PROTOCOL_PORTS[value] ?? 22 })}
             />
           </Form.Item>
-          <Form.Item name="username" label="用户名" rules={[{ required: true, message: '请输入用户名' }]}><Input placeholder="admin" /></Form.Item>
-          <Form.Item name="secret" label="密码" rules={[{ required: true, message: '请输入密码' }]}><Input.Password placeholder="仅以密文存储" /></Form.Item>
+          <Form.Item
+            name="username"
+            label="用户名（VNC 可留空）"
+            dependencies={['protocol']}
+            rules={[{
+              validator: (_, value) => {
+                if (form.getFieldValue('protocol') !== 'vnc' && !(value || '').trim()) {
+                  return Promise.reject(new Error('请输入用户名'))
+                }
+                return Promise.resolve()
+              },
+            }]}
+          >
+            <Input placeholder="admin；VNC 通常无需用户名" />
+          </Form.Item>
+          <Form.Item
+            name="secret"
+            label="密码"
+            dependencies={['protocol']}
+            rules={[{
+              validator: (_, value) => {
+                if (form.getFieldValue('protocol') !== 'rdp' && !value) {
+                  return Promise.reject(new Error('请输入密码'))
+                }
+                return Promise.resolve()
+              },
+            }]}
+          >
+            <Input.Password placeholder="仅以密文存储；VNC 必填，RDP 可留空" />
+          </Form.Item>
           <Form.Item name="port" label="端口" rules={[{ required: true }]}><Input type="number" /></Form.Item>
           <Form.Item name="priority" label="优先级"><Input type="number" /></Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        open={!!graphicalSession}
+        title={`${(graphicalSession?.protocol || 'rdp').toUpperCase()} 远程桌面 - ${graphicalSession?.target ?? ''}`}
+        width={graphicalMaximized ? '100vw' : (typeof window === 'undefined' ? 1200 : Math.min(1400, window.innerWidth - 48))}
+        centered={!graphicalMaximized}
+        footer={null}
+        destroyOnClose={false}
+        onCancel={() => { setGraphicalMaximized(false); setGraphicalSession(null) }}
+        style={graphicalMaximized ? { top: 0, maxWidth: '100vw', margin: 0, paddingBottom: 0 } : undefined}
+        styles={graphicalMaximized ? {
+          content: { padding: 0, borderRadius: 0, height: '100vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+          header: { marginBottom: 0, flex: '0 0 auto' },
+          body: { padding: 0, background: '#111', flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' },
+        } : { body: { padding: 0, background: '#111' } }}
+      >
+        {graphicalSession && (
+          <RdpCanvas
+            session={graphicalSession}
+            maximized={graphicalMaximized}
+            onToggleMaximized={() => setGraphicalMaximized((v) => !v)}
+            onDisconnected={() => { setGraphicalMaximized(false); setGraphicalSession(null) }}
+          />
+        )}
       </Modal>
     </div>
   )

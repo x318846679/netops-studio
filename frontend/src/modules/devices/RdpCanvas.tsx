@@ -5,6 +5,10 @@ import {
 } from '@ant-design/icons'
 import type { RdpSessionResult } from '@/types/assets'
 
+type GuacamoleStream = {
+  index: string
+}
+
 type GuacamoleClient = {
   connect: (data?: string) => void
   disconnect: () => void
@@ -18,8 +22,11 @@ type GuacamoleClient = {
   sendKeyEvent: (pressed: 0 | 1, keysym: number) => void
   sendMouseState: (state: unknown, applyDisplayScale?: boolean) => void
   sendSize: (width: number, height: number) => void
+  createClipboardStream: (mimetype: string) => GuacamoleStream
+  sendAck: (index: string, message: string, code: number) => void
   onstatechange: ((state: number) => void) | null
   onerror: ((status: { code?: number; message?: string }) => void) | null
+  onclipboard: ((stream: GuacamoleStream, mimetype: string) => void) | null
 }
 
 type GuacamoleTunnel = {
@@ -41,7 +48,32 @@ type GuacamoleModule = {
       onmouseup: ((state: unknown) => void) | null
       onmousemove: ((state: unknown) => void) | null
     }
+    StringWriter: new (stream: GuacamoleStream) => {
+      sendText: (text: string) => void
+      sendEnd: () => void
+    }
+    StringReader: new (stream: GuacamoleStream) => {
+      ontext: ((text: string) => void) | null
+      onend: (() => void) | null
+    }
+    ArrayBufferWriter: new (stream: GuacamoleStream) => {
+      sendData: (data: Uint8Array) => void
+      sendEnd: () => void
+    }
   }
+}
+
+/** 与网关约定：多个粘贴文件打包成 JSON，经该 mimetype 的剪贴板流送入 */
+const CLIPBOARD_FILES_MIMETYPE = 'application/x-netops-clipboard-files'
+
+async function fileToBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  let binary = ''
+  const chunkSize = 0x8000
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize))
+  }
+  return btoa(binary)
 }
 
 /** 后端默认给 127.0.0.1，浏览器从其他机器访问时改为当前页面主机 */
@@ -157,13 +189,19 @@ export default function RdpCanvas({
     let connectTimer: number | null = null
     let connected = false
     let reportedError = false
+    let pasteShortcutDown = false
+    let onPaste: ((event: ClipboardEvent) => void) | null = null
+    let onNativeKeyDown: ((event: KeyboardEvent) => void) | null = null
+    let onNativeKeyUp: ((event: KeyboardEvent) => void) | null = null
 
     const reportError = (raw: string) => {
       if (disposed || reportedError || disconnectingRef.current) return
       reportedError = true
-      const text = /unreachable|network|failed to connect/i.test(raw)
-        ? '无法连接 H5 网关，请确认 RDP 网关（8789）已启动'
-        : raw
+      const text = /ECONNREFUSED/i.test(raw)
+        ? `${raw}（目标拒绝连接，请确认设备已开启 VNC/RDP 服务、端口正确且防火墙已放行）`
+        : /unreachable|network|failed to connect/i.test(raw)
+          ? '无法连接 H5 网关，请确认 RDP 网关（8789）已启动'
+          : raw
       setStatus(`连接失败：${text}`)
       message.error(`RDP 连接失败：${text}`)
     }
@@ -214,6 +252,27 @@ export default function RdpCanvas({
           reportError(error.message || `Guacamole 错误码 ${error.code ?? '未知'}`)
         }
 
+        // 远程桌面复制文本 → 写入浏览器系统剪贴板
+        client.onclipboard = (stream, mimetype) => {
+          if (disposed || !client) return
+          if (!mimetype.startsWith('text/')) {
+            client.sendAck(stream.index, 'Clipboard unsupported', 0x0100)
+            return
+          }
+          const reader = new Guacamole.StringReader(stream)
+          let text = ''
+          reader.ontext = (chunk) => { text += chunk }
+          reader.onend = () => {
+            void navigator.clipboard?.writeText(text).then(() => {
+              client?.sendAck(stream.index, 'OK', 0)
+              message.success('已从远程桌面复制文本')
+            }).catch(() => {
+              client?.sendAck(stream.index, 'Clipboard unsupported', 0x0100)
+              message.warning('浏览器拒绝写入剪贴板，请手动复制')
+            })
+          }
+        }
+
         mouse = new Guacamole.Mouse(displayElement)
         // Guacamole 旧式回调直接接收 Mouse.State，不是 DOM/Guacamole 事件对象
         const sendMouse = (state: unknown) => { client?.sendMouseState(state, true) }
@@ -224,10 +283,59 @@ export default function RdpCanvas({
         host.tabIndex = 0
         keyboard = new Guacamole.Keyboard(host)
         keyboard.onkeydown = (keysym) => {
+          // Ctrl/Cmd+V 交给浏览器 paste 事件处理，避免把 'v' 当按键发到远端
+          if (pasteShortcutDown && (keysym === 0x76 || keysym === 0x56)) return false
           client?.sendKeyEvent(1, keysym)
           return false
         }
         keyboard.onkeyup = (keysym) => { client?.sendKeyEvent(0, keysym) }
+
+        onNativeKeyDown = (event) => {
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v') {
+            pasteShortcutDown = true
+          }
+        }
+        onNativeKeyUp = (event) => {
+          if (event.key.toLowerCase() === 'v') pasteShortcutDown = false
+        }
+        host.addEventListener('keydown', onNativeKeyDown, true)
+        host.addEventListener('keyup', onNativeKeyUp, true)
+
+        onPaste = (event) => {
+          if (!connected || !client || disposed) return
+          const files = Array.from(event.clipboardData?.files || [])
+          const text = event.clipboardData?.getData('text/plain') || ''
+          if (!files.length && !text) return
+          event.preventDefault()
+          event.stopPropagation()
+          void (async () => {
+            try {
+              if (files.length > 0) {
+                const payload = {
+                  files: await Promise.all(files.map(async (file) => ({
+                    name: file.name,
+                    size: file.size,
+                    lastModified: file.lastModified,
+                    data: await fileToBase64(file),
+                  }))),
+                }
+                const stream = client!.createClipboardStream(CLIPBOARD_FILES_MIMETYPE)
+                const writer = new Guacamole.ArrayBufferWriter(stream)
+                writer.sendData(new TextEncoder().encode(JSON.stringify(payload)))
+                writer.sendEnd()
+                message.success(`已发送 ${files.length} 个文件到远程剪贴板`)
+              } else {
+                const stream = client!.createClipboardStream('text/plain;charset=utf-8')
+                const writer = new Guacamole.StringWriter(stream)
+                writer.sendText(text)
+                writer.sendEnd()
+              }
+            } catch (error) {
+              message.error(`粘贴失败：${error instanceof Error ? error.message : '未知错误'}`)
+            }
+          })()
+        }
+        host.addEventListener('paste', onPaste)
 
         observer = new ResizeObserver((entries) => {
           const rect = entries[0]?.contentRect
@@ -264,10 +372,14 @@ export default function RdpCanvas({
         mouse.onmouseup = null
         mouse.onmousemove = null
       }
+      if (onPaste) host.removeEventListener('paste', onPaste)
+      if (onNativeKeyDown) host.removeEventListener('keydown', onNativeKeyDown, true)
+      if (onNativeKeyUp) host.removeEventListener('keyup', onNativeKeyUp, true)
       if (client) {
         client.getDisplay().onresize = null
         client.onstatechange = null
         client.onerror = null
+        client.onclipboard = null
         try { client.disconnect() } catch { /* 网关已断开时忽略 */ }
       }
       fitRef.current = () => {}
@@ -294,7 +406,7 @@ export default function RdpCanvas({
         display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
         padding: '8px 12px', color: '#bbb', fontSize: 12, borderBottom: '1px solid #222', flex: '0 0 auto',
       }}>
-        <span>目标 {session.target} · {status} · 点击画面后可用键盘操作</span>
+        <span>目标 {session.target} · {status} · 点击画面后可键盘操作，支持粘贴文本与文件</span>
         <Space size={4}>
           {!isFullscreen && (
             <Button

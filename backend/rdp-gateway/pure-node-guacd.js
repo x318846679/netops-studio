@@ -17,6 +17,8 @@ const net = require('net')
 const crypto = require('crypto')
 const zlib = require('zlib')
 const rdp = require('@electerm/rdpjs')
+const { VNCClient } = require('./vnc-client')
+const { patchCliprdrClient } = require('./cliprdr-files')
 const GuacamoleParser = require('./node_modules/guacamole-lite/lib/vendor/GuacamoleParser.js')
 
 /** guacamole-lite 会按这里的顺序从 token 里取连接参数填进 connect 指令 */
@@ -35,7 +37,13 @@ const CONNECTION_ARGS = [
   'height',
   'dpi',
   'session_id',
+  'type',
 ]
+
+/** 浏览器把粘贴的多个文件打包成 JSON，通过该 mimetype 的 clipboard 流送入网关 */
+const CLIPBOARD_FILES_MIMETYPE = 'application/x-netops-clipboard-files'
+/** 网关发往浏览器的剪贴板流索引起点，避开浏览器分配的流索引 */
+const OUTBOUND_CLIPBOARD_STREAM_BASE = 1000000
 
 const MOUSE_BUTTONS = [
   { mask: 1, button: 1 }, // Guacamole 左键 -> RDP BUTTON1
@@ -277,8 +285,8 @@ function createSession(sessionId, settings, options) {
   const width = clamp(settings.width, 320, 4096)
   const height = clamp(settings.height, 240, 4096)
   const signature = [
-    settings.hostname, settings.port, settings.username, settings.password,
-    width, height, settings.dpi,
+    settings.type || 'rdp', settings.hostname, settings.port, settings.username,
+    settings.password, width, height, settings.dpi,
   ].join('|')
   const session = {
     id: sessionId,
@@ -291,6 +299,8 @@ function createSession(sessionId, settings, options) {
     height,
     subscribers: new Set(),
     rdpClient: null,
+    vncClient: null,
+    connectionType: settings.type || 'rdp',
     connected: false,
     closed: false,
     closeMessage: null,
@@ -305,8 +315,44 @@ function createSession(sessionId, settings, options) {
     idleTimeoutMs: options.idleTimeoutMs,
     lastActivityAt: Date.now(),
     lastIdleReset: 0,
+    clipboard: { kind: 'text', text: '', files: [] },
+    nextClipboardStream: OUTBOUND_CLIPBOARD_STREAM_BASE,
     broadcast(parts) {
       for (const item of this.subscribers) item.send(parts)
+    },
+    /** 把浏览器粘贴的文本写入 RDP 剪贴板（所有订阅者共享） */
+    setClipboardText(text) {
+      session.clipboard = { kind: 'text', text: String(text || ''), files: [] }
+      if (session.connected && session.rdpClient && typeof session.rdpClient.setClipboardData === 'function') {
+        session.rdpClient.setClipboardData(session.clipboard.text)
+      }
+      session.touch()
+    },
+    /** 把浏览器粘贴的文件写入 RDP 剪贴板（RDPECLIP 按需回拉内容） */
+    setClipboardFiles(files) {
+      session.clipboard = { kind: 'files', text: '', files: files || [] }
+      if (session.connected && session.rdpClient && session.rdpClient.cliprdr
+        && typeof session.rdpClient.cliprdr.setClipboardFiles === 'function') {
+        session.rdpClient.cliprdr.setClipboardFiles(files || [])
+      }
+      session.touch()
+    },
+    /** 远端剪贴板文本变化：广播给所有浏览器订阅者 */
+    broadcastClipboard(text) {
+      session.clipboard = { kind: 'text', text: String(text || ''), files: [] }
+      const index = String(session.nextClipboardStream++)
+      const payload = Buffer.from(session.clipboard.text, 'utf8').toString('base64')
+      // Guacamole 单条指令有长度上限，按 ArrayBufferWriter 的默认分片大小发送
+      const chunks = []
+      for (let offset = 0; offset < payload.length; offset += 6048) {
+        chunks.push(payload.slice(offset, offset + 6048))
+      }
+      if (chunks.length === 0) chunks.push('')
+      for (const item of session.subscribers) {
+        item.send(['clipboard', index, 'text/plain;charset=utf-8'])
+        for (const chunk of chunks) item.send(['blob', index, chunk])
+        item.send(['end', index])
+      }
     },
     fail(message, code = 'UPSTREAM_ERROR', error = null) {
       closeSession(this, message, code, error)
@@ -336,6 +382,14 @@ function createSession(sessionId, settings, options) {
     if (session.closed) return
     session.connected = true
     if (session.rdpClient) session.rdpClient.connected = true
+    // RDP 通道就绪后，把浏览器先粘贴进来的内容同步到远端剪贴板
+    if (session.rdpClient && session.rdpClient.cliprdr) {
+      if (session.clipboard.kind === 'files' && session.clipboard.files.length) {
+        session.rdpClient.cliprdr.setClipboardFiles(session.clipboard.files)
+      } else if (session.clipboard.text) {
+        session.rdpClient.setClipboardData(session.clipboard.text)
+      }
+    }
     for (const item of session.subscribers) sendReadyToSubscriber(session, item)
   }
 
@@ -361,8 +415,13 @@ function createSession(sessionId, settings, options) {
         logLevel: 'NONE',
       })
       session.rdpClient = client
+      // 补齐 rdpjs cliprdr 的文件传输能力（文本通道原本已支持）
+      patchCliprdrClient(client.cliprdr)
       client.on('connect', onRdpConnect)
       client.on('bitmap', onBitmap)
+      client.on('clipboard', (text) => {
+        if (!session.closed) session.broadcastClipboard(text)
+      })
       client.on('error', (error) => {
         if (!session.closed) session.fail(error?.message || 'RDP 连接失败', 'UPSTREAM_ERROR', error)
       })
@@ -375,6 +434,79 @@ function createSession(sessionId, settings, options) {
     }
   }
 
+  const startVnc = () => {
+    const port = clamp(settings.port, 1, 65535)
+    const host = settings.hostname
+    if (!host) {
+      session.fail('VNC 连接参数不完整（主机）', 'CLIENT_BAD_REQUEST')
+      return
+    }
+    log(`连接 VNC ${host}:${port}（会话 ${sessionId}）`)
+    try {
+      // VNC 帧缓冲矩形直接走与 RDP 位图相同的 PNG 广播逻辑
+      const onFramebuffer = (rect) => {
+        if (session.closed) return
+        applyBitmapToFramebuffer(session, {
+          data: rect.data, width: rect.w, height: rect.h,
+          destLeft: rect.x, destTop: rect.y,
+        })
+        if (session.subscribers.size === 0) return
+        try {
+          const png = rgbaToPng(rect.data, rect.w, rect.h)
+          session.broadcast([
+            'png', '0', '0', String(rect.x), String(rect.y), png.toString('base64'),
+          ])
+          scheduleSessionSync(session)
+        } catch (error) {
+          log('VNC 位图编码失败:', error.message)
+        }
+      }
+      const createVnc = options.createVncClient || ((opts) => new VNCClient(opts))
+      const client = createVnc({
+        host, port, password: settings.password || '',
+        timeout: 8000,
+      })
+      session.vncClient = client
+      client.on('connect', (info) => {
+        // 以服务端实际帧缓冲尺寸为准，避免 CopyRect/Raw 越界
+        if (info && info.width && info.height) {
+          if (info.width !== session.width || info.height !== session.height) {
+            session.width = info.width
+            session.height = info.height
+            session.framebuffer = Buffer.alloc(session.width * session.height * 4)
+          }
+        }
+        onRdpConnect()
+      })
+      client.on('framebuffer', onFramebuffer)
+      client.on('resize', (info) => {
+        if (session.closed || !info) return
+        session.width = info.width
+        session.height = info.height
+        session.framebuffer = Buffer.alloc(session.width * session.height * 4)
+        session.broadcast(['size', '0', String(info.width), String(info.height)])
+        scheduleSessionSync(session)
+      })
+      client.on('error', (error) => {
+        if (session.closed) return
+        const raw = error?.message || ''
+        let message = raw || 'VNC 连接失败'
+        if (/ECONNREFUSED/.test(raw)) {
+          message = `无法连接 VNC 服务 ${host}:${port}（目标拒绝连接）：请确认设备已开启 VNC 服务、端口正确且防火墙已放行`
+        } else if (/ETIMEDOUT|EHOSTUNREACH|ENETUNREACH/.test(raw)) {
+          message = `无法连接 VNC 服务 ${host}:${port}（网络超时或不可达）：请检查端口与网络连通性`
+        }
+        session.fail(message, 'UPSTREAM_ERROR', error)
+      })
+      client.on('close', () => {
+        if (!session.closed) session.fail('VNC 会话已关闭', 'RESOURCE_CLOSED')
+      })
+      client.connect()
+    } catch (error) {
+      session.fail(error?.message || 'VNC 客户端初始化失败', 'UPSTREAM_ERROR', error)
+    }
+  }
+
   session.keepaliveTimer = setInterval(() => {
     if (!session.closed && session.subscribers.size > 0) {
       session.broadcast(['sync', String(nextTimestamp(session))])
@@ -384,7 +516,8 @@ function createSession(sessionId, settings, options) {
 
   if (session.sessions) session.sessions.set(sessionId, session)
   touchSession(session)
-  startRdp()
+  if (session.connectionType === 'vnc') startVnc()
+  else startRdp()
   return session
 }
 
@@ -393,7 +526,7 @@ function closeSession(session, message, code = 'RESOURCE_CLOSED', error = null) 
   session.closed = true
   session.closeMessage = message || '远程桌面会话已关闭'
   session.closeCode = code
-  if (error) session.log('RDP 错误:', error.stack || error.message)
+  if (error) session.log('会话错误:', error.stack || error.message)
   else if (message) session.log(`会话 ${session.id}: ${message}`)
   if (session.syncTimer) clearTimeout(session.syncTimer)
   if (session.keepaliveTimer) clearInterval(session.keepaliveTimer)
@@ -417,10 +550,22 @@ function closeSession(session, message, code = 'RESOURCE_CLOSED', error = null) 
     try { client.close() } catch { /* 忽略关闭异常 */ }
     session.rdpClient = null
   }
+  if (session.vncClient) {
+    const vnc = session.vncClient
+    vnc.removeAllListeners()
+    try { vnc.disconnect() } catch { /* 忽略关闭异常 */ }
+    session.vncClient = null
+  }
 }
 
 function applyMouse(session, x, y, mask) {
   session.touch()
+  if (session.connectionType === 'vnc') {
+    const vnc = session.vncClient
+    if (vnc && !vnc.closed && !session.closed) vnc.sendPointer(x, y, mask & 0x07)
+    session.lastMouse = { x, y, mask }
+    return
+  }
   const client = session.rdpClient
   if (!client || !client.connected || session.closed) return
   for (const { mask: bit, button } of MOUSE_BUTTONS) {
@@ -443,6 +588,11 @@ function applyMouse(session, x, y, mask) {
 
 function applyKey(session, keysym, pressed) {
   session.touch()
+  if (session.connectionType === 'vnc') {
+    const vnc = session.vncClient
+    if (vnc && !vnc.closed && !session.closed) vnc.sendKey(keysym, pressed)
+    return
+  }
   const client = session.rdpClient
   if (!client || !client.connected || session.closed) return
   const mapped = keysymToRdp(keysym)
@@ -470,6 +620,7 @@ function handleGuacdSocket(socket, options = {}) {
     readySent: false,
     closed: false,
     detached: false,
+    inboundStreams: new Map(),
     send(parts) {
       if (socket.destroyed || subscriber.closed) return
       socket.write(toInstruction(parts))
@@ -482,7 +633,7 @@ function handleGuacdSocket(socket, options = {}) {
   }
 
   const failSocket = (message, code = 'CLIENT_BAD_REQUEST', error = null) => {
-    if (error) log('RDP 错误:', error.stack || error.message)
+    if (error) log('会话错误:', error.stack || error.message)
     else if (message) log('会话错误:', message)
     if (!subscriber.closed) {
       subscriber.send(['error', String(message).slice(0, 300), code])
@@ -515,7 +666,9 @@ function handleGuacdSocket(socket, options = {}) {
           height: params[11],
           dpi: params[12],
           session_id: params[13] || '',
+          type: params[14] || 'rdp',
         }
+        log(`握手 connect: type=${handshakeSettings.type} host=${handshakeSettings.hostname} port=${handshakeSettings.port} args=${params.length}`)
         const persistent = Boolean(handshakeSettings.session_id)
         const sessionId = handshakeSettings.session_id || `oneoff-${connectionId}`
         let session = sessions.get(sessionId)
@@ -527,11 +680,12 @@ function handleGuacdSocket(socket, options = {}) {
           const width = clamp(handshakeSettings.width, 320, 4096)
           const height = clamp(handshakeSettings.height, 240, 4096)
           const signature = [
-            handshakeSettings.hostname, handshakeSettings.port, handshakeSettings.username,
+            handshakeSettings.type || 'rdp', handshakeSettings.hostname,
+            handshakeSettings.port, handshakeSettings.username,
             handshakeSettings.password, width, height, handshakeSettings.dpi,
           ].join('|')
           if (session.signature !== signature) {
-            log(`会话 ${sessionId} 连接参数变化，重建 RDP 连接`)
+            log(`会话 ${sessionId} 连接参数变化，重建远程连接`)
             session.fail('连接参数已变更，正在重新建立会话', 'SESSION_RESTART')
             sessions.delete(sessionId)
             session = null
@@ -544,6 +698,7 @@ function handleGuacdSocket(socket, options = {}) {
             sessions,
             persistent,
             createClient: options.createClient,
+            createVncClient: options.createVncClient,
           })
         } else {
           log(`复用 RDP 会话 ${sessionId}`)
@@ -565,6 +720,56 @@ function handleGuacdSocket(socket, options = {}) {
       }
       const session = subscriber.session
       if (!session || session.closed) return
+
+      // Guacamole 剪贴板/文件流：浏览器 paste 事件送来的文本或文件
+      if (opcode === 'clipboard' || opcode === 'file') {
+        subscriber.inboundStreams.set(params[0], {
+          kind: opcode,
+          mimetype: params[1] || '',
+          filename: params[2] || '',
+          chunks: [],
+        })
+        return
+      }
+      if (opcode === 'blob') {
+        const inbound = subscriber.inboundStreams.get(params[0])
+        if (inbound && params[1]) inbound.chunks.push(Buffer.from(params[1], 'base64'))
+        return
+      }
+      if (opcode === 'end') {
+        const inbound = subscriber.inboundStreams.get(params[0])
+        if (!inbound) return
+        subscriber.inboundStreams.delete(params[0])
+        const body = Buffer.concat(inbound.chunks)
+        if (inbound.kind === 'clipboard' && inbound.mimetype === CLIPBOARD_FILES_MIMETYPE) {
+          try {
+            const parsed = JSON.parse(body.toString('utf8'))
+            const files = (parsed.files || []).map((file) => ({
+              name: file.name || 'file',
+              size: Number(file.size) || 0,
+              lastModified: Number(file.lastModified) || Date.now(),
+              data: Buffer.from(file.data || '', 'base64'),
+            }))
+            session.setClipboardFiles(files)
+            log(`剪贴板已写入 ${files.length} 个文件`)
+          } catch (error) {
+            log('剪贴板文件解析失败:', error.message)
+          }
+        } else if (inbound.kind === 'clipboard') {
+          session.setClipboardText(body.toString('utf8'))
+        } else if (inbound.kind === 'file') {
+          session.setClipboardFiles([{
+            name: inbound.filename || 'file',
+            size: body.length,
+            lastModified: Date.now(),
+            data: body,
+          }])
+        }
+        subscriber.send(['ack', String(params[0]), 'OK', '0'])
+        return
+      }
+      if (opcode === 'ack') return
+
       if (opcode === 'mouse') {
         applyMouse(
           session,

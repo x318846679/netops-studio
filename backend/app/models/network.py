@@ -205,6 +205,8 @@ class Topology(Base, TimestampMixin):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id", ondelete="SET NULL"), nullable=True)
     current_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # 演示拓扑的专业介绍（JSON：principle/scenarios/key_points），由 AI 生成时写入
+    design_intro: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class TopologyNode(Base, TimestampMixin):
@@ -243,6 +245,8 @@ class TopologyNode(Base, TimestampMixin):
     width: Mapped[float | None] = mapped_column(nullable=True)
     height: Mapped[float | None] = mapped_column(nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 示意设备应做的网络配置（VLAN/路由/安全策略等），AI 生成演示拓扑时写入
+    config_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class TopologyEdge(Base, TimestampMixin):
@@ -263,6 +267,8 @@ class TopologyEdge(Base, TimestampMixin):
     is_decorative: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     # 连线样式：straight=直线（默认），orthogonal=直角折线
     line_style: Mapped[str] = mapped_column(String(16), default="straight", nullable=False)
+    # 连线角色：auto=自动判断，physical=物理链路，logical=逻辑链路，backup=冗余/备份链路
+    link_role: Mapped[str] = mapped_column(String(16), default="auto", nullable=False)
     notes: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
 

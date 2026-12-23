@@ -91,7 +91,8 @@ def create_credential(db: Session, payload: CredentialCreate) -> DeviceCredentia
     if exists:
         raise ConflictError(f"凭据名称已存在：{payload.name}")
     try:
-        ciphertext, nonce, key_source = credential_vault.encrypt_secret(payload.secret)
+        # RDP / VNC 允许空密码，仍然加密存储（密文非空），避免明文与数据库非空约束冲突
+        ciphertext, nonce, key_source = credential_vault.encrypt_secret(payload.secret or "")
     except credential_vault.CredentialVaultError as exc:
         raise ConflictError(str(exc)) from exc
     data = payload.model_dump(exclude={"secret"})
@@ -121,14 +122,16 @@ def update_credential(db: Session, credential_id: int, payload: CredentialUpdate
         )
         if exists:
             raise ConflictError(f"凭据名称已存在：{data['name']}")
-    if data.get("secret"):
-        try:
-            ciphertext, nonce, key_source = credential_vault.encrypt_secret(data.pop("secret"))
-        except credential_vault.CredentialVaultError as exc:
-            raise ConflictError(str(exc)) from exc
-        credential.secret_ciphertext = ciphertext
-        credential.secret_nonce = nonce
-        credential.key_source = key_source
+    if "secret" in data:
+        secret = data.pop("secret")
+        if secret is not None:
+            try:
+                ciphertext, nonce, key_source = credential_vault.encrypt_secret(secret)
+            except credential_vault.CredentialVaultError as exc:
+                raise ConflictError(str(exc)) from exc
+            credential.secret_ciphertext = ciphertext
+            credential.secret_nonce = nonce
+            credential.key_source = key_source
     for key, value in data.items():
         setattr(credential, key, value)
     db.flush()
@@ -704,7 +707,7 @@ def open_session(db: Session, user_id: int, payload: SessionCreate) -> DeviceSes
     protocol = (credential.protocol or "ssh").lower()
     if protocol not in ("ssh", "telnet"):
         raise ConflictError(
-            f"该凭据协议为 {protocol.upper()}，不能建立 SSH/Telnet 终端会话；请使用网页内 RDP（H5）连接"
+            f"该凭据协议为 {protocol.upper()}，不能建立 SSH/Telnet 终端会话；请使用网页内 RDP/VNC（H5）连接"
         )
     try:
         client = connect_by_protocol(host, protocol, credential.port, credential.username, secret)

@@ -38,6 +38,7 @@ const Backups = lazyWithRetry(() => import('@/modules/backups/Backups'))
 const Checkins = lazyWithRetry(() => import('@/modules/checkins/Checkins'))
 const DataBackup = lazyWithRetry(() => import('@/modules/databackup/DataBackup'))
 const Devices = lazyWithRetry(() => import('@/modules/devices/Devices'))
+const Icons = lazyWithRetry(() => import('@/modules/icons/Icons'))
 const FloorPlans = lazyWithRetry(() => import('@/modules/floorplans/FloorPlans'))
 const Printers = lazyWithRetry(() => import('@/modules/printers/Printers'))
 const PrinterSelfService = lazyWithRetry(() => import('@/modules/printers/PrinterSelfService'))
@@ -112,6 +113,7 @@ export default function App() {
               <Route path="floorplans" element={<FloorPlans />} />
               <Route path="printers" element={<Printers />} />
               <Route path="devices" element={<Devices />} />
+              <Route path="icons" element={<Icons />} />
               <Route path="sites" element={<Sites />} />
               <Route path="inventory" element={<Inventory />} />
               <Route path="ipam" element={<Ipam />} />

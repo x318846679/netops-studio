@@ -11,16 +11,17 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db, require_permission
 from app.audit.service import log_action
 from app.core.database import SessionLocal
-from app.core.errors import AppError, ForbiddenError, UnauthorizedError
+from app.core.errors import AppError, ForbiddenError, NotFoundError, UnauthorizedError
 from app.core.logging import logger
+from app.models.assets import DeviceCredential
 from app.models.auth import User
 from app.repositories.user import UserRepository
 from app.schemas.remote import (
     CommandCreate, CommandOut, CredentialCreate, CredentialOut, CredentialUpdate,
-    SessionCreate, SessionOut,
+    GraphicalSessionCreate, GraphicalSessionOut, SessionCreate, SessionOut,
 )
 from app.security.jwt import decode_access_token
-from app.services import remote_service
+from app.services import remote_service, rdp_gateway_service
 
 router = APIRouter(prefix="/remote", tags=["远程运维"])
 
@@ -92,6 +93,34 @@ def delete_credential(
     )
     db.commit()
     return {"message": "SSH 凭据已删除"}
+
+
+# ---------- RDP / VNC 图形会话（凭据统一由远程运维模块管理） ----------
+
+@router.post("/graphical-session", response_model=GraphicalSessionOut, summary="发起 RDP/VNC 图形会话（H5）")
+def create_graphical_session(
+    payload: GraphicalSessionCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("remote:write")),
+) -> GraphicalSessionOut:
+    """使用远程运维凭据发起 H5 图形会话，密码只经后端加密写入网关票据。"""
+    credential = db.get(DeviceCredential, payload.credential_id)
+    if credential is None:
+        raise NotFoundError("远程凭据不存在")
+    result = rdp_gateway_service.create_rdp_session(
+        db, credential.device_id, None, None,
+        width=payload.width, height=payload.height, dpi=payload.dpi,
+        credential_id=payload.credential_id,
+        protocol=(credential.protocol or "ssh").lower(),
+    )
+    log_action(
+        db, "remote.graphical_session.open", user_id=user.id, username=user.username,
+        target_type="device_credential", target_id=credential.id,
+        after={"device_id": credential.device_id, "protocol": result["protocol"],
+               "target": result["target"]},
+    )
+    db.commit()
+    return GraphicalSessionOut(**result)
 
 
 # ---------- SSH 会话 ----------

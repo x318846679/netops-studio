@@ -19,6 +19,17 @@ export const assetsApi = {
     return api.post<Icon>('/assets/icons/upload', form).then((r) => r.data)
   },
 
+  /** 更新图标（转移分类、修改中文名/设备类型/启用状态） */
+  updateIcon: (id: number, data: { category?: string; name_zh?: string | null; device_type?: string | null; enabled?: boolean }) =>
+    api.put<Icon>(`/assets/icons/${id}`, data).then((r) => r.data),
+
+  /** 批量把图标转移到目标分类 */
+  moveIconsCategory: (iconIds: number[], category: string) =>
+    api.post<{ updated: number; category: string }>('/assets/icons/move-category', {
+      icon_ids: iconIds,
+      category,
+    }).then((r) => r.data),
+
   sites: () => api.get<Site[]>('/assets/sites').then((r) => r.data),
   createSite: (data: { name: string; code?: string; description?: string }) =>
     api.post<Site>('/assets/sites', data).then((r) => r.data),
@@ -44,9 +55,9 @@ export const assetsApi = {
   /** 在服务端本机拉起 mstsc 远程桌面（服务端与浏览器同机时点一下即弹出窗口） */
   launchRdp: (id: number) =>
     api.post<{ message: string; target: string }>(`/assets/devices/${id}/launch-rdp`).then((r) => r.data),
-  /** 查询设备已保存的 RDP 账号信息（后端不返回密码明文） */
-  rdpCredential: (id: number) =>
-    api.get<RdpCredentialInfo>(`/assets/devices/${id}/rdp-credential`).then((r) => r.data),
+  /** 查询设备已保存的图形会话账号信息（后端不返回密码明文） */
+  rdpCredential: (id: number, protocol: 'rdp' | 'vnc' = 'rdp') =>
+    api.get<RdpCredentialInfo>(`/assets/devices/${id}/rdp-credential`, { params: { protocol } }).then((r) => r.data),
   /** 后端生成加密连接票据，浏览器只拿到 token 与网关地址 */
   rdpSession: (id: number, data: RdpSessionPayload) =>
     api.post<RdpSessionResult>(`/assets/devices/${id}/rdp-session`, data).then((r) => r.data),

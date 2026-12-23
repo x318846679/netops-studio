@@ -49,8 +49,8 @@ def test_node_device_association(client: TestClient):
         json={"name": "测试节点关联", "category": "enterprise"},
     ).json()["id"]
 
-    # 非分组节点必须关联设备
-    bad = client.post(f"/api/v1/topology/{tid}/nodes", headers=headers, json={"name": "孤立节点"})
+    # 设备节点要么关联真实设备，要么填写名称作为示意设备；两者都没有时拒绝
+    bad = client.post(f"/api/v1/topology/{tid}/nodes", headers=headers, json={"pos_x": 1, "pos_y": 2})
     assert bad.status_code == 422
 
     node = client.post(
@@ -111,7 +111,7 @@ def test_point_node(client: TestClient):
     assert body["device_id"] is None
     assert body["name"] == "前台 PC-01"
 
-    # 点位不允许关联真实设备；设备节点仍必须有设备 ID
+    # 点位不允许关联真实设备；设备节点既无名称也未关联设备时拒绝
     bad = client.post(
         f"/api/v1/topology/{tid}/nodes", headers=headers,
         json={"node_type": "point", "name": "非法点位", "device_id": 1},
@@ -119,7 +119,7 @@ def test_point_node(client: TestClient):
     assert bad.status_code == 422
     bad_device = client.post(
         f"/api/v1/topology/{tid}/nodes", headers=headers,
-        json={"node_type": "device", "name": "非法设备"},
+        json={"node_type": "device"},
     )
     assert bad_device.status_code == 422
 
@@ -457,3 +457,126 @@ def test_printer_node_association_and_snapshot(client: TestClient):
         client.delete(f"/api/v1/topology/{tid}", headers=headers)
         client.delete(f"/api/v1/printers/{pid1}", headers=headers)
         client.delete(f"/api/v1/printers/{pid2}", headers=headers)
+
+
+def test_free_device_node_for_pure_drawing(client: TestClient):
+    """示意设备：不关联真实资产即可新增、连线、改属性与删除。"""
+    headers = _auth(client)
+    tid = client.post(
+        "/api/v1/topology", headers=headers,
+        json={"name": "纯绘图拓扑", "category": "lan"},
+    ).json()["id"]
+    try:
+        node = client.post(
+            f"/api/v1/topology/{tid}/nodes", headers=headers,
+            json={
+                "node_type": "device", "name": "核心交换机-01", "device_type": "switch",
+                "device_ip": "10.0.0.1", "pos_x": 120, "pos_y": 80,
+            },
+        )
+        assert node.status_code == 200, node.text
+        body = node.json()
+        assert body["device_id"] is None
+        assert body["device_name"] is None
+        assert body["node_type"] == "device"
+        assert body["name"] == "核心交换机-01"
+        assert body["device_ip"] == "10.0.0.1"
+
+        second = client.post(
+            f"/api/v1/topology/{tid}/nodes", headers=headers,
+            json={"node_type": "device", "name": "汇聚交换机-A", "device_type": "switch"},
+        )
+        assert second.status_code == 200, second.text
+
+        # 示意设备之间可创建装饰连线（不关联真实链路），备注可作连线标签
+        edge = client.post(
+            f"/api/v1/topology/{tid}/edges", headers=headers,
+            json={
+                "source_node_id": body["id"], "target_node_id": second.json()["id"],
+                "is_decorative": True, "notes": "10GE",
+            },
+        )
+        assert edge.status_code == 200, edge.text
+        assert edge.json()["is_decorative"] is True
+        assert edge.json()["notes"] == "10GE"
+
+        # 属性可改设备类型/IP
+        updated = client.put(
+            f"/api/v1/topology/{tid}/nodes/{body['id']}", headers=headers,
+            json={"device_type": "router", "device_ip": "10.0.0.254"},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["device_type"] == "router"
+        assert updated.json()["device_ip"] == "10.0.0.254"
+
+        # 示意设备没有设备接口
+        iface = client.get(
+            f"/api/v1/topology/{tid}/nodes/{body['id']}/interfaces", headers=headers,
+        )
+        assert iface.status_code == 409
+
+        # 快照导出/导入保留示意设备与连线
+        snapshot = client.get(f"/api/v1/topology/{tid}/snapshot", headers=headers).json()
+        assert len(snapshot["nodes"]) == 2
+        assert all(n["device_id"] is None for n in snapshot["nodes"])
+        imported = client.put(f"/api/v1/topology/{tid}/import", headers=headers, json=snapshot)
+        assert imported.status_code == 200, imported.text
+        nodes_after = client.get(f"/api/v1/topology/{tid}/nodes", headers=headers).json()
+        assert len(nodes_after) == 2
+        edges_after = client.get(f"/api/v1/topology/{tid}/edges", headers=headers).json()
+        assert len(edges_after) == 1
+    finally:
+        client.delete(f"/api/v1/topology/{tid}", headers=headers)
+
+
+def test_edge_link_role_create_update_and_snapshot(client: TestClient):
+    """连线角色（物理/逻辑/冗余）可创建、可编辑、非法值拒绝，并随快照保存。"""
+    headers = _auth(client)
+    tid = client.post(
+        "/api/v1/topology", headers=headers, json={"name": "测试连线角色"},
+    ).json()["id"]
+    try:
+        n1 = client.post(
+            f"/api/v1/topology/{tid}/nodes", headers=headers,
+            json={"node_type": "device", "name": "防火墙", "device_type": "firewall"},
+        ).json()["id"]
+        n2 = client.post(
+            f"/api/v1/topology/{tid}/nodes", headers=headers,
+            json={"node_type": "device", "name": "核心交换机", "device_type": "switch"},
+        ).json()["id"]
+        created = client.post(
+            f"/api/v1/topology/{tid}/edges", headers=headers,
+            json={
+                "source_node_id": n1, "target_node_id": n2,
+                "is_decorative": True, "link_role": "backup", "notes": "10GE",
+            },
+        )
+        assert created.status_code == 200, created.text
+        assert created.json()["link_role"] == "backup"
+
+        # 默认角色为 auto
+        default_edge = client.post(
+            f"/api/v1/topology/{tid}/edges", headers=headers,
+            json={"source_node_id": n1, "target_node_id": n2, "is_decorative": True},
+        )
+        assert default_edge.status_code == 200, default_edge.text
+        assert default_edge.json()["link_role"] == "auto"
+
+        updated = client.put(
+            f"/api/v1/topology/{tid}/edges/{created.json()['id']}", headers=headers,
+            json={"link_role": "logical"},
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["link_role"] == "logical"
+
+        bad = client.put(
+            f"/api/v1/topology/{tid}/edges/{created.json()['id']}", headers=headers,
+            json={"link_role": "invalid"},
+        )
+        assert bad.status_code == 422
+
+        snapshot = client.get(f"/api/v1/topology/{tid}/snapshot", headers=headers).json()
+        roles = sorted(edge["link_role"] for edge in snapshot["edges"])
+        assert roles == ["auto", "logical"]
+    finally:
+        client.delete(f"/api/v1/topology/{tid}", headers=headers)

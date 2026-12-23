@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Avatar, Button, Dropdown, Grid, Input, Layout, Menu, Modal, Space, Tag, Tooltip, message } from 'antd'
 import {
-  CalendarOutlined, CloudServerOutlined, DatabaseOutlined, DeploymentUnitOutlined,
-  DesktopOutlined, FileTextOutlined, HddOutlined, InboxOutlined, LinkOutlined, LogoutOutlined, MenuOutlined, MoonOutlined,
-  ProjectOutlined, PrinterOutlined, RobotOutlined, SaveOutlined, SettingOutlined, SunOutlined, SwapOutlined,
-  UserOutlined, EnvironmentOutlined,
+  ApartmentOutlined, AppstoreOutlined, CalendarOutlined, CloudServerOutlined, DashboardOutlined,
+  DatabaseOutlined, DeploymentUnitOutlined, DesktopOutlined, EnvironmentOutlined, FileTextOutlined,
+  HddOutlined, InboxOutlined, LinkOutlined, LogoutOutlined, MenuFoldOutlined, MenuOutlined,
+  MoonOutlined, PrinterOutlined, ProjectOutlined, RobotOutlined, SaveOutlined, SettingOutlined,
+  SolutionOutlined, SunOutlined, SwapOutlined, ToolOutlined, UserOutlined,
 } from '@ant-design/icons'
 import type { MenuProps } from 'antd'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
@@ -14,26 +15,66 @@ import { useAuthStore } from '@/stores/auth'
 
 const { Header, Sider, Content } = Layout
 
+/** 按业务域分组的导航菜单：分组可折叠展开，形成抽屉式的分层入口 */
+const navGroups = [
+  { key: 'overview', label: '概览', paths: ['/dashboard'] },
+  { key: 'network-view', label: '网络视图', paths: ['/topology', '/floorplans'] },
+  { key: 'assets', label: '资产与资源', paths: ['/devices', '/icons', '/sites', '/racks', '/printers', '/inventory'] },
+  { key: 'network-base', label: '网络基础', paths: ['/ipam', '/links'] },
+  { key: 'ops', label: '运维保障', paths: ['/remote', '/backups', '/data-backup'] },
+  { key: 'collab', label: '工作协同', paths: ['/tasks', '/checkins', '/tickets'] },
+  { key: 'ai', label: '智能辅助', paths: ['/ai'] },
+  { key: 'system', label: '系统', paths: ['/system'] },
+]
+
 const navItems: MenuProps['items'] = [
-  { key: '/dashboard', icon: <DesktopOutlined />, label: '首页仪表盘' },
-  { key: '/topology', icon: <DeploymentUnitOutlined />, label: '网络拓扑' },
-  { key: '/floorplans', icon: <ProjectOutlined />, label: '室内平面图' },
-  { key: '/printers', icon: <PrinterOutlined />, label: '打印机管理' },
-  { key: '/devices', icon: <CloudServerOutlined />, label: '设备资产' },
-  { key: '/sites', icon: <EnvironmentOutlined />, label: '站点管理' },
-  { key: '/inventory', icon: <InboxOutlined />, label: 'IT 物资出入库' },
-  { key: '/ipam', icon: <DatabaseOutlined />, label: 'IP 地址管理' },
-  { key: '/links', icon: <LinkOutlined />, label: '链路管理' },
-  { key: '/racks', icon: <HddOutlined />, label: '机房机柜' },
-  { key: '/remote', icon: <DesktopOutlined />, label: '远程运维' },
-  { key: '/backups', icon: <SwapOutlined />, label: '配置备份' },
-  { key: '/data-backup', icon: <SaveOutlined />, label: '数据备份' },
-  { key: '/tasks', icon: <ProjectOutlined />, label: 'IT 项目管理' },
-  { key: '/checkins', icon: <CalendarOutlined />, label: '周期任务打卡' },
-  { key: '/tickets', icon: <FileTextOutlined />, label: 'IT 工单' },
+  { key: '/dashboard', icon: <DashboardOutlined />, label: '首页仪表盘' },
+  {
+    key: 'network-view', icon: <DeploymentUnitOutlined />, label: '网络视图',
+    children: [
+      { key: '/topology', icon: <ApartmentOutlined />, label: '网络拓扑' },
+      { key: '/floorplans', icon: <ProjectOutlined />, label: '室内平面图' },
+    ],
+  },
+  {
+    key: 'assets', icon: <CloudServerOutlined />, label: '资产与资源',
+    children: [
+      { key: '/devices', icon: <DesktopOutlined />, label: '设备资产' },
+      { key: '/icons', icon: <AppstoreOutlined />, label: '图标管理' },
+      { key: '/sites', icon: <EnvironmentOutlined />, label: '站点管理' },
+      { key: '/racks', icon: <HddOutlined />, label: '机房机柜' },
+      { key: '/printers', icon: <PrinterOutlined />, label: '打印机管理' },
+      { key: '/inventory', icon: <InboxOutlined />, label: 'IT 物资出入库' },
+    ],
+  },
+  {
+    key: 'network-base', icon: <LinkOutlined />, label: '网络基础',
+    children: [
+      { key: '/ipam', icon: <DatabaseOutlined />, label: 'IP 地址管理' },
+      { key: '/links', icon: <ApartmentOutlined />, label: '链路管理' },
+    ],
+  },
+  {
+    key: 'ops', icon: <ToolOutlined />, label: '运维保障',
+    children: [
+      { key: '/remote', icon: <DesktopOutlined />, label: '远程运维' },
+      { key: '/backups', icon: <SwapOutlined />, label: '配置备份' },
+      { key: '/data-backup', icon: <SaveOutlined />, label: '数据备份' },
+    ],
+  },
+  {
+    key: 'collab', icon: <SolutionOutlined />, label: '工作协同',
+    children: [
+      { key: '/tasks', icon: <ProjectOutlined />, label: 'IT 项目管理' },
+      { key: '/checkins', icon: <CalendarOutlined />, label: '周期任务打卡' },
+      { key: '/tickets', icon: <FileTextOutlined />, label: 'IT 工单' },
+    ],
+  },
   { key: '/ai', icon: <RobotOutlined />, label: 'AI 助手' },
   { key: '/system', icon: <SettingOutlined />, label: '系统管理' },
 ]
+
+const findNavGroup = (path: string) => navGroups.find((group) => group.paths.includes(path))
 
 interface Props {
   dark: boolean
@@ -42,6 +83,8 @@ interface Props {
 
 export default function MainLayout({ dark, onToggleTheme }: Props) {
   const [collapsed, setCollapsed] = useState(false)
+  const [drawerMode, setDrawerMode] = useState(false)
+  const [openKeys, setOpenKeys] = useState<string[]>([])
   const [pwOpen, setPwOpen] = useState(false)
   const [oldPw, setOldPw] = useState('')
   const [newPw, setNewPw] = useState('')
@@ -53,7 +96,23 @@ export default function MainLayout({ dark, onToggleTheme }: Props) {
   const navigate = useNavigate()
   const location = useLocation()
 
-  useEffect(() => { setCollapsed(isMobile) }, [isMobile])
+  const isOverlay = isMobile || drawerMode
+  const currentGroup = findNavGroup(location.pathname)
+  const showScrim = isOverlay && !collapsed
+
+  useEffect(() => {
+    setCollapsed(drawerMode ? false : isMobile)
+  }, [drawerMode, isMobile])
+
+  // 切换页面时自动展开当前所在分组，手风琴式一次只打开一个分类抽屉
+  useEffect(() => {
+    const group = findNavGroup(location.pathname)
+    if (group) setOpenKeys([group.key])
+  }, [location.pathname])
+
+  const handleOpenChange = (keys: string[]) => {
+    setOpenKeys(keys.length ? [keys[keys.length - 1]] : [])
+  }
 
   const doLogout = () => {
     logout()
@@ -85,29 +144,33 @@ export default function MainLayout({ dark, onToggleTheme }: Props) {
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
-      {isMobile && !collapsed ? (
+      {showScrim ? (
         <div
           key="scrim"
           className="app-mobile-scrim"
-          onClick={() => setCollapsed(true)}
+          onClick={() => {
+            if (isMobile) setCollapsed(true)
+            else setDrawerMode(false)
+          }}
           aria-hidden="true"
         />
       ) : null}
       <Sider
         key="sider"
-        collapsible
+        collapsible={!isOverlay}
         collapsed={collapsed}
         onCollapse={setCollapsed}
-        breakpoint="lg"
+        breakpoint={isOverlay ? undefined : 'lg'}
         collapsedWidth={isMobile ? 0 : 80}
         theme={dark ? 'dark' : 'light'}
-        style={isMobile ? {
+        style={isOverlay ? {
           position: 'fixed',
           top: 0,
           bottom: 0,
           left: 0,
           zIndex: 900,
           height: '100vh',
+          boxShadow: '0 8px 32px rgba(0,0,0,.22)',
         } : undefined}
       >
         <div key="logo" className="app-logo" onClick={() => navigate('/')} style={{ cursor: 'pointer' }}>
@@ -120,13 +183,19 @@ export default function MainLayout({ dark, onToggleTheme }: Props) {
           theme={dark ? 'dark' : 'light'}
           items={navItems}
           selectedKeys={[location.pathname]}
-          onClick={({ key }) => { navigate(key); if (isMobile) setCollapsed(true) }}
+          openKeys={openKeys}
+          onOpenChange={handleOpenChange}
+          onClick={({ key }) => {
+            navigate(key)
+            if (isMobile) setCollapsed(true)
+            if (drawerMode) setDrawerMode(false)
+          }}
         />
       </Sider>
       <Layout key="content-layout">
         <Header key="header" className="app-header">
           <Space key="header-actions">
-            {isMobile && (
+            {isMobile ? (
               <Button
                 key="menu-toggle"
                 type="text"
@@ -134,7 +203,16 @@ export default function MainLayout({ dark, onToggleTheme }: Props) {
                 aria-label="打开导航菜单"
                 onClick={() => setCollapsed(false)}
               />
+            ) : (
+              <Tooltip key="drawer-toggle" title={drawerMode ? '退出抽屉式导航' : '抽屉式展开导航'}>
+                <Button
+                  type="text"
+                  icon={drawerMode ? <MenuFoldOutlined /> : <MenuOutlined />}
+                  onClick={() => setDrawerMode((v) => !v)}
+                />
+              </Tooltip>
             )}
+            {currentGroup && <Tag key="current-group" color="geekblue">{currentGroup.label}</Tag>}
             <Tag key="version" color="blue">v0.1.0 · 第八阶段</Tag>
             <Tooltip key="theme" title={dark ? '切换浅色主题' : '切换深色主题'}>
               <Button
