@@ -1,7 +1,8 @@
 import { api, SSH_TIMEOUT } from './client'
 import type {
   BackupDiff, BackupRecord, BackupRunResult, BackupScope, CollectionResult, CollectionTask,
-  ConfigBackup, IpConflict, RestoreResult, SiteBackupConfig, SiteBackupConfigValues,
+  ConfigBackup, IntegrityCheck, IntegrityRepairResult, IpConflict, RestoreResult,
+  SiteBackupConfig, SiteBackupConfigValues,
 } from '@/types/backups'
 
 export const backupsApi = {
@@ -31,6 +32,11 @@ export const dataBackupApi = {
     ).then((r) => r.data),
   restore: (recordId: number, confirm: boolean) =>
     api.post<RestoreResult>('/data-backup/restore', { record_id: recordId, confirm }, { timeout: 120000 }).then((r) => r.data),
+  /** 数据完整性体检：检查外键一致性 */
+  integrity: () => api.get<IntegrityCheck>('/data-backup/integrity').then((r) => r.data),
+  /** 修复外键不一致；apply=false 时仅预演 */
+  repairIntegrity: (apply: boolean) =>
+    api.post<IntegrityRepairResult>('/data-backup/integrity/repair', { apply }, { timeout: 120000 }).then((r) => r.data),
 }
 
 export const collectionApi = {

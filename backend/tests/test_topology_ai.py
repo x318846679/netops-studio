@@ -279,6 +279,132 @@ def test_normalize_draft_fills_missing_config_and_intro():
     assert intro["key_points"]
 
 
+def test_rule_draft_recognizes_single_arm_routing_scenario():
+    """「单臂路由」必须生成单臂路由结构，而非固定三层演示图。"""
+    nodes, edges = topology_ai.rule_draft("生成一个单臂路由拓扑")
+    assert len(nodes) == 4
+    assert len(edges) == 3
+    assert any("单臂路由" in n["name"] for n in nodes)
+    assert any(n["device_type"] == "switch" for n in nodes)
+    assert sum(1 for n in nodes if n["device_type"] == "terminal") == 2
+    assert any("Trunk" in (e.get("label") or "") for e in edges)
+    assert any("dot1q" in (n.get("config_note") or "") for n in nodes)
+    intro = topology_ai.normalize_intro(None, nodes)
+    assert "单臂路由" in intro["principle"]
+
+
+def test_rule_draft_recognizes_hq_branch_and_dual_core():
+    """特定场景描述生成对应结构，不回退默认三层图。"""
+    nodes, edges = topology_ai.rule_draft("总部和分支通过专线互联，分支下挂办公终端")
+    names = [n["name"] for n in nodes]
+    assert any("总部" in name for name in names)
+    assert any("分支" in name for name in names)
+    assert any("专线" in (e.get("label") or "") for e in edges)
+
+    nodes2, edges2 = topology_ai.rule_draft("画一个双核心冗余拓扑")
+    cores = [n for n in nodes2 if "核心交换机" in n["name"]]
+    assert len(cores) == 2
+    assert any(e.get("link_role") == "backup" for e in edges2)
+
+
+def test_generate_topology_allocates_enough_tokens_and_reports_fallback(
+    client, admin_token: str, ai_config_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """结构化拓扑生成给足 max_tokens；AI 失败时明确标识降级原因。"""
+    cfg = client.put(
+        "/api/v1/ai/config",
+        headers=_auth(admin_token),
+        json={
+            "enabled": True,
+            "base_url": "https://llm.example.com/v1",
+            "model": "test-model",
+            "api_key": "sk-test-secret",
+            "max_tokens": 1200,
+        },
+    )
+    assert cfg.status_code == 200, cfg.text
+
+    seen: dict[str, object] = {}
+
+    def fake_call(config, api_key, messages):
+        seen["max_tokens"] = config["max_tokens"]
+        return json.dumps({
+            "nodes": [
+                {"key": "r", "name": "单臂路由器", "device_type": "router", "layer": 1},
+                {"key": "sw", "name": "VLAN 交换机", "device_type": "switch", "layer": 5},
+            ],
+            "edges": [{"source": "r", "target": "sw", "label": "Trunk VLAN10/20"}],
+        }), None
+
+    monkeypatch.setattr(ai_service, "call_model", fake_call)
+    tid = _create_topology(client, admin_token, "AI 额度与降级")
+    try:
+        resp = client.post(
+            f"/api/v1/topology/{tid}/ai-draft",
+            headers=_auth(admin_token),
+            json={"description": "生成一个单臂路由拓扑"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert seen["max_tokens"] >= 4096
+        assert resp.json()["source"] == "ai"
+        assert resp.json()["fallback_reason"] is None
+
+        def failing_call(config, api_key, messages):
+            raise RuntimeError("模拟大模型不可用")
+
+        monkeypatch.setattr(ai_service, "call_model", failing_call)
+        draft2 = client.post(
+            f"/api/v1/topology/{tid}/ai-draft",
+            headers=_auth(admin_token),
+            json={"description": "生成一个单臂路由拓扑"},
+        )
+        assert draft2.status_code == 200, draft2.text
+        assert draft2.json()["source"] == "rule"
+        assert "模拟大模型不可用" in (draft2.json()["fallback_reason"] or "")
+        assert any("单臂路由" in n["name"] for n in draft2.json()["nodes"])
+    finally:
+        client.delete(f"/api/v1/topology/{tid}", headers=_auth(admin_token))
+
+
+def test_call_model_reports_reasoning_token_exhaustion(monkeypatch: pytest.MonkeyPatch) -> None:
+    """推理型模型耗尽 max_tokens 时给出可操作提示。"""
+    import httpx
+
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"choices": [{
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": None, "reasoning_content": "thinking..."},
+            }]}
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            return FakeResponse()
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    from app.core.errors import AppError
+
+    with pytest.raises(AppError, match="max_tokens"):
+        ai_service.call_model(
+            {"base_url": "https://llm.example.com/v1", "model": "m",
+             "temperature": 0.2, "max_tokens": 1200, "timeout_seconds": 10},
+            "sk-test",
+            [{"role": "user", "content": "hi"}],
+        )
+
+
 def test_normalize_draft_keeps_edge_link_role():
     """AI 生成的连线角色被保留：未给时默认物理链路，非法值回退物理链路。"""
     raw = {

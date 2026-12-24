@@ -15,7 +15,7 @@ import logging
 import re
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.assets import IconRegistry
@@ -119,6 +119,14 @@ _MENTION_RE = re.compile(
 _SYSTEM_PROMPT = """你是 NetOps Studio 的网络拓扑绘制助手。
 用户会用自然语言描述一个网络结构，你需要把它转成可直接绘制的拓扑 JSON。
 
+【首要原则】严格按用户描述中的设备、数量、连接关系与场景生成，不要套用固定三层模板，
+描述未提及的设备、层级与链路不要凭空添加。若用户指定特定场景（如单臂路由、双核心冗余、
+总部+分支、DMZ 服务器区等），必须准确体现该场景的关键结构：
+- 单臂路由：路由器通过一条 Trunk 链路下联交换机，路由器上用子接口（dot1q termination）
+  对应各 VLAN 网关，交换机接不同 VLAN 的终端/服务器；
+- 双核心冗余：两台核心交换机互联并双上联汇聚/防火墙，关键链路标注主备；
+- 总部+分支：明确总部侧与分支侧设备，经出口/专线互联。
+
 只输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释文字：
 {"name":"演示拓扑","principle":"拓扑原理说明","scenarios":["应用场景1","应用场景2"],"key_points":["设计要点1","设计要点2"],"nodes":[{"key":"n1","name":"核心交换机-01","device_type":"switch","role":"core","device_ip":"10.0.0.1","layer":3,"zone":"核心区","config":"配置管理 VLAN 与 Loopback0；VLANIF 作为业务网关；与汇聚做 Eth-Trunk；运行 OSPF Area 0；配置 ACL/QoS。"}],"edges":[{"source":"n1","target":"n2","label":"10GE","line_style":"straight","link_role":"physical"}]}
 
@@ -207,6 +215,22 @@ def default_config_note(
 
 def rule_intro(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     """按设备组成生成专业介绍：拓扑原理、应用场景、设计要点。"""
+    joined_names = " ".join(str(node.get("name") or "") for node in nodes)
+    if "单臂路由" in joined_names:
+        return {
+            "principle": (
+                "单臂路由（Router-on-a-Stick）在一台路由器与交换机之间仅用一条物理 Trunk 链路，"
+                "通过 802.1Q 子接口为每个 VLAN 提供三层网关，实现不同 VLAN 间的受控互通；"
+                "交换机下联端口按 VLAN 划分二层广播域，跨 VLAN 流量经路由器子接口转发并由 ACL 控制。"
+            ),
+            "scenarios": ["小型企业/分支多 VLAN 互通", "教学演示与 VLAN 间路由实验", "端口资源有限的单出口组网"],
+            "key_points": [
+                "路由器子接口配置 dot1q termination vid 与对应 VLAN 网关地址，并在子接口间启用 ACL 隔离",
+                "Trunk 链路仅放行必要 VLAN，交换机 Access 端口绑定部门 VLAN 并开启端口安全",
+                "单臂链路承载全部跨 VLAN 流量，需关注带宽瓶颈，业务量较大时建议改为三层交换机",
+                "各 VLAN 通过 DHCP 地址池或中继分配地址，网关统一指向对应子接口",
+            ],
+        }
     types = {str(node.get("device_type") or "") for node in nodes}
     layers = {int(node.get("layer") or 0) for node in nodes}
     parts: list[str] = []
@@ -298,9 +322,129 @@ def _default_demo() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     return nodes, edges
 
 
+def _scenario_draft(text: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """识别常见专业场景，生成体现该场景关键结构的规则草稿。
+
+    解决以往「描述里没有精确匹配关键词就一律回退固定三层演示图」的问题。
+    """
+    lowered = (text or "").lower()
+
+    # 单臂路由：单条 Trunk 上联 + 路由器子接口承担多 VLAN 网关
+    if re.search(r"单臂路由|router[\s-]*on[\s-]*a[\s-]*stick|单臂", lowered):
+        spec = [
+            ("r1", "单臂路由器", "router", 1,
+             "单物理接口下联交换机并配置 802.1Q 子接口（如 GE0/0/0.10、GE0/0/0.20），"
+             "dot1q termination vid 对应各业务 VLAN；子接口地址作为 VLAN 网关；"
+             "开启子接口间 ACL 控制与 DHCP 中继。"),
+            ("sw1", "VLAN 接入交换机", "switch", 5,
+             "上联路由器端口配置 Trunk 仅放行 VLAN 10/20；下联端口按部门划入 Access VLAN；"
+             "开启端口安全、STP 边缘端口与广播抑制。"),
+            ("pc1", "办公终端-VLAN10", "terminal", 7,
+             "通过 DHCP 获取 VLAN10 地址段，默认网关指向路由器 GE0/0/0.10 子接口。"),
+            ("pc2", "业务终端-VLAN20", "terminal", 7,
+             "通过 DHCP 或静态地址接入 VLAN20，网关指向 GE0/0/0.20；跨 VLAN 访问受 ACL 控制。"),
+        ]
+        nodes = [
+            {"key": key, "name": name, "device_type": dtype, "layer": layer, "config_note": config}
+            for key, name, dtype, layer, config in spec
+        ]
+        pairs = [
+            ("r1", "sw1", "Trunk VLAN10/20", "physical"),
+            ("sw1", "pc1", "Access VLAN10", "physical"),
+            ("sw1", "pc2", "Access VLAN20", "physical"),
+        ]
+        edges = [
+            {"source": s, "target": t, "label": label, "link_role": role}
+            for s, t, label, role in pairs
+        ]
+        return nodes, edges
+
+    # 总部 + 分支：经专线/隧道互联的两站点结构
+    if re.search(r"总部.{0,12}分支|分支.{0,12}总部|总部分支|广域网|\bwan\b|专线互联", lowered):
+        spec = [
+            ("internet", "互联网出口", "network_cloud", 0,
+             "向运营商申请公网地址与专线；出口配置默认路由指向运营商网关并启用 NAT。"),
+            ("hq_r", "总部出口路由器", "router", 1,
+             "配置公网地址、默认路由与 NAT；下联防火墙并配置到分支网段的专线/IPSec 路由。"),
+            ("br_r", "分支路由器", "router", 1,
+             "配置专线/隧道对接总部；内网口启用 DHCP 中继与到总部业务网的路由。"),
+            ("hq_fw", "总部防火墙", "firewall", 2,
+             "划分 trust/untrust/dmz 安全域；按最小权限放行总部与分支互访策略并留存会话日志。"),
+            ("hq_core", "总部核心交换机", "switch", 3,
+             "配置管理 VLAN 与 Loopback0；VLANIF 作总部网关；运行 OSPF 并配置 ACL/QoS。"),
+            ("br_sw", "分支接入交换机", "switch", 5,
+             "按部门划分 VLAN；上联 Trunk 只放行必要 VLAN；开启端口安全与广播抑制。"),
+            ("hq_pc", "总部办公终端", "terminal", 7,
+             "DHCP 获取总部办公网段地址，经核心与防火墙访问分支与互联网。"),
+            ("br_pc", "分支办公终端", "terminal", 7,
+             "DHCP 获取分支网段地址，经分支路由器与专线访问总部业务系统。"),
+        ]
+        nodes = [
+            {"key": key, "name": name, "device_type": dtype, "layer": layer, "config_note": config}
+            for key, name, dtype, layer, config in spec
+        ]
+        pairs = [
+            ("internet", "hq_r", "10GE", "physical"),
+            ("hq_r", "hq_fw", "10GE", "physical"),
+            ("hq_r", "br_r", "专线/IPSec", "logical"),
+            ("hq_fw", "hq_core", "10GE", "physical"),
+            ("hq_core", "hq_pc", "GE", "physical"),
+            ("br_r", "br_sw", "GE", "physical"),
+            ("br_sw", "br_pc", "GE", "physical"),
+        ]
+        edges = [
+            {"source": s, "target": t, "label": label, "link_role": role}
+            for s, t, label, role in pairs
+        ]
+        return nodes, edges
+
+    # 双核心 / 高可用冗余
+    if re.search(r"双核心|核心冗余|高可用|\bvrrp\b|堆叠|核心双机", lowered):
+        spec = [
+            ("internet", "互联网出口", "network_cloud", 0),
+            ("r1", "出口路由器", "router", 1),
+            ("fw", "边界防火墙", "firewall", 2),
+            ("core1", "核心交换机-01", "switch", 3),
+            ("core2", "核心交换机-02", "switch", 3),
+            ("agg1", "汇聚交换机-A", "switch", 4),
+            ("agg2", "汇聚交换机-B", "switch", 4),
+            ("acc1", "接入交换机-01", "switch", 5),
+            ("srv", "服务器区", "server", 6),
+            ("pc", "办公终端", "terminal", 7),
+        ]
+        nodes = [
+            {"key": key, "name": name, "device_type": dtype, "layer": layer,
+             "config_note": default_config_note(dtype, name, layer)}
+            for key, name, dtype, layer in spec
+        ]
+        pairs = [
+            ("internet", "r1", "10GE", "physical"),
+            ("r1", "fw", "10GE", "physical"),
+            ("fw", "core1", "10GE", "physical"),
+            ("fw", "core2", "10GE", "physical"),
+            ("core1", "core2", "堆叠/VRRP", "backup"),
+            ("core1", "agg1", "10GE", "physical"),
+            ("core2", "agg2", "10GE", "physical"),
+            ("agg1", "agg2", "冗余备份", "backup"),
+            ("agg1", "acc1", "GE", "physical"),
+            ("agg2", "srv", "10GE", "physical"),
+            ("acc1", "pc", "GE", "physical"),
+        ]
+        edges = [
+            {"source": s, "target": t, "label": label, "link_role": role}
+            for s, t, label, role in pairs
+        ]
+        return nodes, edges
+
+    return None
+
+
 def rule_draft(description: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """规则解析：识别设备关键词、数量与出现顺序，连接相邻层级。"""
+    """规则解析：先识别专业场景，再按设备关键词、数量与出现顺序连接相邻层级。"""
     text = description or ""
+    scenario = _scenario_draft(text)
+    if scenario is not None:
+        return scenario
     nodes: list[dict[str, Any]] = []
     seq: list[list[str]] = []
     first_group: dict[int, list[str]] = {}
@@ -603,10 +747,23 @@ def apply_draft(
     *,
     replace: bool = True,
     intro: dict[str, Any] | None = None,
-) -> tuple[int, int]:
-    """把草稿节点/连线写入拓扑（全部为示意设备，不关联真实资产）。"""
+    user_id: int | None = None,
+) -> dict[str, Any]:
+    """把草稿节点/连线写入拓扑（全部为示意设备，不关联真实资产）。
+
+    覆盖模式在清空前自动保存一份版本快照，避免误覆盖丢失人工布局。
+    """
     topo = topology_service._get_topology(db, topo_id)
+    auto_snapshot_version: int | None = None
     if replace:
+        existing = db.scalar(
+            select(func.count()).select_from(TopologyNode).where(TopologyNode.topology_id == topo_id)
+        ) or 0
+        if existing:
+            auto_snapshot_version = topology_service.save_version(
+                db, topo_id, "AI 覆盖前自动快照", user_id,
+            )
+            topo = topology_service._get_topology(db, topo_id)
         for node in list(db.scalars(
             select(TopologyNode).where(TopologyNode.topology_id == topo_id)
         )):
@@ -649,7 +806,12 @@ def apply_draft(
         ))
         created_edges += 1
     db.flush()
-    return len(key_to_id), created_edges
+    return {
+        "created_nodes": len(key_to_id),
+        "created_edges": created_edges,
+        "auto_snapshot_version": auto_snapshot_version,
+        "revision": int(topo.revision or 1),
+    }
 
 
 def generate_topology(
@@ -660,9 +822,17 @@ def generate_topology(
     *,
     apply: bool = True,
     replace: bool = True,
+    expected_revision: int | None = None,
 ) -> TopologyGenerateOut:
-    """按描述生成演示拓扑（AI 优先，失败/未配置时用规则解析）。"""
-    topology_service._get_topology(db, topo_id)
+    """按描述生成演示拓扑（AI 优先，失败/未配置时用规则解析）。
+
+    apply=False 时为只读生成，expected_revision 过期不阻断；
+    apply=True 真正写入拓扑时才要求 revision 一致。
+    """
+    if apply:
+        topology_service.check_revision(db, topo_id, expected_revision)
+    else:
+        topology_service._get_topology(db, topo_id)
     text = (description or "").strip()
 
     nodes: list[dict[str, Any]] = []
@@ -670,6 +840,7 @@ def generate_topology(
     intro: dict[str, Any] | None = None
     source = "rule"
     model_name: str | None = None
+    fallback_reason: str | None = None
 
     config: dict[str, Any] = {}
     api_key: str | None = None
@@ -679,20 +850,27 @@ def generate_topology(
             api_key = ai_service.get_api_key(config)
     except Exception as exc:  # 配置读取异常不应阻断绘制
         logger.warning("读取 AI 配置失败，改用规则解析：%s", exc)
+        fallback_reason = f"读取 AI 配置失败：{exc}"
+    if not config.get("enabled") or not api_key:
+        fallback_reason = fallback_reason or "未启用大模型或未配置 API Key"
 
     if config.get("enabled") and api_key:
         try:
+            # 结构化拓扑含每节点配置与专业介绍，推理型模型还需先输出思维链，
+            # 因此给足输出额度（不低于 4096），并在推理耗尽时自动升额重试。
+            call_config = dict(config)
+            call_config["max_tokens"] = max(int(config.get("max_tokens") or 1200), 4096)
             context = {
                 "用户描述": text,
                 "层级约定": "0 互联网出口，1 路由器，2 防火墙，3 核心交换机，4 汇聚交换机，5 接入交换机/负载均衡，6 服务器，7 终端/无线AP",
                 "可用device_type": list(_KNOWN_TYPES),
-                "输出要求": "每个节点给出 config（应做的网络配置）；顶层给出 principle/scenarios/key_points 专业介绍",
+                "输出要求": "严格按用户描述生成设备与连线，不添加未提及的设备；每个节点给出 config；顶层给出 principle/scenarios/key_points 专业介绍",
             }
             messages = [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
             ]
-            answer, _ = ai_service.call_model(config, api_key, messages)
+            answer, _ = ai_service.call_model_with_retry(call_config, api_key, messages)
             parsed = ai_service._parse_json_object(answer)
             ai_nodes, ai_edges = normalize_draft(parsed)
             if ai_nodes:
@@ -700,8 +878,11 @@ def generate_topology(
                 intro = normalize_intro(parsed, nodes)
                 source = "ai"
                 model_name = str(config.get("model") or "") or None
+            else:
+                fallback_reason = "大模型输出未包含可解析的拓扑 JSON"
         except Exception as exc:
             logger.warning("AI 生成拓扑失败，改用规则解析：%s", exc)
+            fallback_reason = str(exc)
 
     if not nodes:
         rule_nodes, rule_edges = rule_draft(text)
@@ -710,10 +891,16 @@ def generate_topology(
         intro = normalize_intro(None, nodes)
 
     created_nodes = created_edges = 0
+    revision = int(topology_service._get_topology(db, topo_id).revision or 1)
+    auto_snapshot_version: int | None = None
     if apply and nodes:
-        created_nodes, created_edges = apply_draft(
-            db, topo_id, nodes, edges, replace=replace, intro=intro,
+        applied = apply_draft(
+            db, topo_id, nodes, edges, replace=replace, intro=intro, user_id=user.id,
         )
+        created_nodes = applied["created_nodes"]
+        created_edges = applied["created_edges"]
+        auto_snapshot_version = applied["auto_snapshot_version"]
+        revision = applied["revision"]
 
     if source == "ai":
         summary = (
@@ -722,9 +909,9 @@ def generate_topology(
         )
     else:
         summary = (
-            f"未调用大模型（未启用/未配置或调用失败），已按内置规则生成演示拓扑："
-            f"{len(nodes)} 个示意设备、{len(edges)} 条连接"
+            f"已按内置规则生成拓扑：{len(nodes)} 个示意设备、{len(edges)} 条连接"
             + (f"，已写入 {created_nodes} 个节点" if apply else "")
+            + (f"（降级原因：{fallback_reason}）" if fallback_reason else "")
         )
 
     return TopologyGenerateOut(
@@ -737,4 +924,7 @@ def generate_topology(
         applied=bool(apply and created_nodes > 0),
         created_nodes=created_nodes,
         created_edges=created_edges,
+        revision=revision,
+        auto_snapshot_version=auto_snapshot_version,
+        fallback_reason=fallback_reason,
     )

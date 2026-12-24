@@ -320,10 +320,10 @@ def ensure_bootstrap_admin(db: Session) -> None:
     role_specs = {
         "system_admin": ("系统管理员", ["*"]),
         "network_admin": ("网络管理员", ["device:*", "topology:*", "ipam:*", "link:*", "rack:*", "remote:*", "backup:*", "collect:*", "ai:*", "task:*", "inventory:*", "ticket:*", "printer:*"]),
-        "network_operator": ("网络运维人员", ["device:read", "topology:read", "link:read", "remote:*", "backup:*", "collect:*", "ai:read", "task:*", "inventory:*", "ticket:*", "printer:read", "printer:write"]),
+        "network_operator": ("网络运维人员", ["device:read", "topology:read", "topology:analyze", "topology:ai", "topology:export", "link:read", "remote:*", "backup:*", "collect:*", "ai:read", "task:*", "inventory:*", "ticket:*", "printer:read", "printer:write"]),
         # 注意：require_permission 仅支持精确码与「模块:*」，不支持「*:read」通配，
         # 故只读角色必须逐模块显式登记读权限。
-        "read_only": ("只读用户", ["*:read", "device:read", "topology:read", "ipam:read", "link:read", "backup:read", "collect:read", "ai:read", "task:read", "inventory:read", "ticket:read", "printer:read"]),
+        "read_only": ("只读用户", ["*:read", "device:read", "topology:read", "topology:export", "ipam:read", "link:read", "backup:read", "collect:read", "ai:read", "task:read", "inventory:read", "ticket:read", "printer:read"]),
     }
     roles: dict[str, Role] = {}
     for code, (name, perms) in role_specs.items():

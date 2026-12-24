@@ -26,8 +26,19 @@ class NotFoundError(AppError):
 
 
 class ConflictError(AppError):
-    def __init__(self, message: str = "资源冲突") -> None:
-        super().__init__("CONFLICT", message, status.HTTP_409_CONFLICT)
+    def __init__(self, message: str = "资源冲突", detail: Any = None) -> None:
+        super().__init__("CONFLICT", message, status.HTTP_409_CONFLICT, detail)
+
+
+class RevisionConflictError(ConflictError):
+    """乐观锁冲突：拓扑已被其他会话修改，拒绝静默覆盖。"""
+
+    def __init__(self, expected: int | None, current: int) -> None:
+        super().__init__(
+            "拓扑已被其他操作修改，请刷新后重试",
+            detail={"code": "REVISION_CONFLICT", "expected_revision": expected, "current_revision": current},
+        )
+        self.code = "REVISION_CONFLICT"
 
 
 class ForbiddenError(AppError):

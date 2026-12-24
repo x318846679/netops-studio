@@ -421,7 +421,7 @@ test('VNC 连接被拒绝时给出明确的中文提示', async (t) => {
     const client = new EventEmitter()
     client.disconnect = () => {}
     client.connect = () => setImmediate(() => {
-      client.emit('error', new Error('connect ECONNREFUSED 172.16.97.200:5900'))
+      client.emit('error', new Error('connect ECONNREFUSED 192.0.2.10:5900'))
     })
     vncClients.push(client)
     return client
@@ -439,7 +439,7 @@ test('VNC 连接被拒绝时给出明确的中文提示', async (t) => {
 
   socket.write(toInstruction(['select', 'vnc']))
   socket.write(toInstruction([
-    'connect', 'VERSION_1_0_0', '172.16.97.200', '5900', '', 'secret',
+    'connect', 'VERSION_1_0_0', '192.0.2.10', '5900', '', 'secret',
     '', '', '', '', '', '1280', '800', '96', 'device-vnc-refused', 'vnc',
   ]))
   const deadline = Date.now() + 3000
@@ -447,7 +447,7 @@ test('VNC 连接被拒绝时给出明确的中文提示', async (t) => {
     await new Promise((resolve) => setTimeout(resolve, 10))
   }
   assert.equal(vncClients.length, 1)
-  assert.match(received, /无法连接 VNC 服务 172\.16\.97\.200:5900/)
+  assert.match(received, /无法连接 VNC 服务 192\.0\.2\.10:5900/)
   assert.match(received, /目标拒绝连接/)
   assert.match(received, /防火墙已放行/)
 })

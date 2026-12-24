@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  Alert, Button, Card, Checkbox, Empty, Input, Modal, Select, Space, Tag, Typography, Upload, message,
+  Alert, Button, Card, Checkbox, Empty, Input, Modal, Popconfirm, Select, Space, Tag, Typography, Upload, message,
 } from 'antd'
 import {
-  ImportOutlined, ReloadOutlined, SwapOutlined, UploadOutlined,
+  DeleteOutlined, ImportOutlined, ReloadOutlined, SwapOutlined, UploadOutlined,
 } from '@ant-design/icons'
 import { assetsApi } from '@/api/assets'
 import { apiErrorMessage } from '@/api/client'
-import type { Icon } from '@/types/assets'
+import type { Icon, IconDeleteResult } from '@/types/assets'
 import { iconUrl } from '@/utils/iconUrl'
 
 const CATEGORY_LABELS: Record<string, string> = {
@@ -34,6 +34,7 @@ export default function Icons() {
   const [selectedIds, setSelectedIds] = useState<number[]>([])
   const [targetCategory, setTargetCategory] = useState<string | undefined>(undefined)
   const [moving, setMoving] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const [importing, setImporting] = useState(false)
   const [uploadOpen, setUploadOpen] = useState(false)
   const [uploadFile, setUploadFile] = useState<File | null>(null)
@@ -149,6 +150,46 @@ export default function Icons() {
     }
   }
 
+  const deleteResultText = (res: IconDeleteResult) => {
+    const parts = [`已删除 ${res.deleted} 个图标`]
+    if (res.detached_devices) parts.push(`${res.detached_devices} 台设备已解除图标关联`)
+    if (res.detached_topology_nodes) parts.push(`${res.detached_topology_nodes} 个拓扑节点已解除图标关联`)
+    if (res.removed_files) parts.push(`清理 ${res.removed_files} 个图标文件`)
+    return parts.join('，')
+  }
+
+  const deleteOne = async (icon: Icon) => {
+    setDeleting(true)
+    try {
+      const res = await assetsApi.removeIcon(icon.id)
+      message.success(deleteResultText(res))
+      setSelectedIds((prev) => prev.filter((id) => id !== icon.id))
+      load()
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    } finally {
+      setDeleting(false)
+    }
+  }
+
+  const deleteSelected = async () => {
+    if (!selectedIds.length) {
+      message.info('请先勾选要删除的图标')
+      return
+    }
+    setDeleting(true)
+    try {
+      const res = await assetsApi.removeIcons(selectedIds)
+      message.success(deleteResultText(res))
+      setSelectedIds([])
+      load()
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    } finally {
+      setDeleting(false)
+    }
+  }
+
   const openUpload = () => {
     setUploadFile(null)
     setUploadCategory(category !== ALL_CATEGORIES ? category : 'other')
@@ -184,7 +225,7 @@ export default function Icons() {
         showIcon
         style={{ marginBottom: 16 }}
         message="图标分类用于拓扑、平面图与设备表单中的图标筛选"
-        description="可直接在图标卡片底部切换分类，或勾选多个图标后批量转移到目标分类；转移只调整图标归属，不影响已关联该图标的设备与拓扑节点。"
+        description="可直接在图标卡片底部切换分类，或勾选多个图标后批量转移到目标分类；删除图标会同时解除设备、拓扑节点对该图标的关联（不会删除设备本身），并清理已上传的自定义图标文件。"
       />
 
       <Card>
@@ -244,6 +285,22 @@ export default function Icons() {
           >
             转移到所选分类
           </Button>
+          <Popconfirm
+            title={`确定删除选中的 ${selectedIds.length} 个图标？`}
+            description="将解除设备与拓扑节点的图标关联，不会删除设备。"
+            okText="删除"
+            okButtonProps={{ danger: true }}
+            onConfirm={() => void deleteSelected()}
+          >
+            <Button
+              danger
+              icon={<DeleteOutlined />}
+              loading={deleting}
+              disabled={!selectedIds.length}
+            >
+              删除所选
+            </Button>
+          </Popconfirm>
           {selectedIds.length > 0 && (
             <Button type="link" onClick={() => setSelectedIds([])}>清空选择</Button>
           )}
@@ -279,6 +336,27 @@ export default function Icons() {
                     onChange={(e) => toggleOne(icon.id, e.target.checked)}
                     style={{ position: 'absolute', top: 6, left: 6 }}
                   />
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    style={{ position: 'absolute', top: 2, right: 2 }}
+                  >
+                    <Popconfirm
+                      title={`删除图标「${icon.name_zh ?? icon.original_name}」？`}
+                      description="将解除设备与拓扑节点的图标关联，不会删除设备。"
+                      okText="删除"
+                      okButtonProps={{ danger: true }}
+                      onConfirm={() => void deleteOne(icon)}
+                    >
+                      <Button
+                        type="text"
+                        size="small"
+                        danger
+                        icon={<DeleteOutlined />}
+                        loading={deleting}
+                        aria-label="删除图标"
+                      />
+                    </Popconfirm>
+                  </div>
                   <img
                     src={iconUrl(icon.file_path)}
                     alt={icon.original_name}
@@ -310,6 +388,9 @@ export default function Icons() {
                     <Typography.Text type="secondary" style={{ fontSize: 10 }}>
                       {icon.device_type}
                     </Typography.Text>
+                  )}
+                  {icon.source === 'upload' && (
+                    <Tag color="blue" style={{ fontSize: 10, marginInlineEnd: 0, lineHeight: '16px' }}>自定义</Tag>
                   )}
                 </div>
               )

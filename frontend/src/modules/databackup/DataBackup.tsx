@@ -3,7 +3,8 @@ import {
   Alert, Button, Card, Input, InputNumber, Modal, Select, Space, Table, Tag, Typography, message,
 } from 'antd'
 import {
-  CloudUploadOutlined, ReloadOutlined, RollbackOutlined, SettingOutlined,
+  CloudUploadOutlined, MedicineBoxOutlined, ReloadOutlined, RollbackOutlined,
+  SafetyCertificateOutlined, SettingOutlined,
 } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { assetsApi } from '@/api/assets'
@@ -11,7 +12,8 @@ import { dataBackupApi } from '@/api/backups'
 import { apiErrorMessage } from '@/api/client'
 import type { Site } from '@/types/assets'
 import type {
-  BackupRecord, BackupScope, SiteBackupConfig, SiteBackupConfigValues,
+  BackupRecord, BackupScope, IntegrityCheck, IntegrityViolation, SiteBackupConfig,
+  SiteBackupConfigValues,
 } from '@/types/backups'
 
 const STATUS_COLOR: Record<string, string> = {
@@ -50,6 +52,9 @@ export default function DataBackup() {
   const [manualScope, setManualScope] = useState<BackupScope>('full')
   const [configOpen, setConfigOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [integrityOpen, setIntegrityOpen] = useState(false)
+  const [integrity, setIntegrity] = useState<IntegrityCheck | null>(null)
+  const [integrityLoading, setIntegrityLoading] = useState(false)
   const [draft, setDraft] = useState<SiteBackupConfigValues>({
     enabled: true, scope: 'full', share_path: '', username: '', secret: '', clear_secret: false,
     interval_hours: 24, retain_count: 7,
@@ -132,6 +137,72 @@ export default function DataBackup() {
       message.error(apiErrorMessage(e))
     } finally {
       setBusy(false)
+    }
+  }
+
+  const checkIntegrity = async () => {
+    setIntegrityLoading(true)
+    try {
+      const result = await dataBackupApi.integrity()
+      setIntegrity(result)
+      setIntegrityOpen(true)
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    } finally {
+      setIntegrityLoading(false)
+    }
+  }
+
+  const repairIntegrity = async () => {
+    setIntegrityLoading(true)
+    try {
+      // 先预演拿到修复计划，再让用户确认后执行
+      const plan = await dataBackupApi.repairIntegrity(false)
+      if (plan.planned === 0) {
+        message.info('未发现需要修复的外键不一致')
+        setIntegrity(await dataBackupApi.integrity())
+        return
+      }
+      const setNullCount = plan.actions.filter((a) => a.action === 'set_null').length
+      const deleteCount = plan.actions.length - setNullCount
+      Modal.confirm({
+        title: `确认修复 ${plan.planned} 处外键不一致？`,
+        content: (
+          <div>
+            <Typography.Paragraph>
+              将把 {setNullCount} 处孤儿引用置空，并删除 {deleteCount} 条失去关联的子记录（不会删除主数据）。
+            </Typography.Paragraph>
+            <Typography.Paragraph type="secondary">
+              修复后建议重新执行一次备份。操作会记录审计日志。
+            </Typography.Paragraph>
+          </div>
+        ),
+        okText: '确认修复',
+        okButtonProps: { danger: true },
+        cancelText: '取消',
+        onOk: async () => {
+          setIntegrityLoading(true)
+          try {
+            const result = await dataBackupApi.repairIntegrity(true)
+            message.success(
+              result.healthy
+                ? `已修复 ${result.repaired} 处外键不一致，数据完整性恢复正常${result.safety_backup_path ? `；修复前快照：${result.safety_backup_path}` : ''}`
+                : `已修复 ${result.repaired} 处，仍剩余 ${result.remaining ?? 0} 处`,
+            )
+            setIntegrity(await dataBackupApi.integrity())
+            load()
+          } catch (e) {
+            message.error(apiErrorMessage(e))
+            throw e
+          } finally {
+            setIntegrityLoading(false)
+          }
+        },
+      })
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    } finally {
+      setIntegrityLoading(false)
     }
   }
 
@@ -240,6 +311,30 @@ export default function DataBackup() {
     },
   ]
 
+  const violationColumns: ColumnsType<IntegrityViolation> = [
+    { title: '表', dataIndex: 'table', width: 160 },
+    { title: '外键列', dataIndex: 'column', width: 130 },
+    { title: '行', dataIndex: 'rowid', width: 70 },
+    {
+      title: '引用值',
+      dataIndex: 'value',
+      width: 90,
+      render: (value: IntegrityViolation['value']) => (value ?? '-'),
+    },
+    {
+      title: '引用的表',
+      dataIndex: 'parent_table',
+      width: 150,
+      render: (value: string) => value,
+    },
+    {
+      title: '删除规则',
+      dataIndex: 'on_delete',
+      width: 110,
+      render: (value: string) => <Tag>{value}</Tag>,
+    },
+  ]
+
   return (
     <div>
       <Card title="数据备份与还原">
@@ -275,7 +370,30 @@ export default function DataBackup() {
           立即备份
         </Button>
         <Button icon={<ReloadOutlined />} onClick={load}>刷新</Button>
+        <Button
+          icon={<SafetyCertificateOutlined />}
+          loading={integrityLoading}
+          onClick={() => void checkIntegrity()}
+        >
+          数据体检
+        </Button>
       </Space>
+
+      {configs.some((config) => config.last_status === 'failed') && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="存在失败的自动备份"
+          description={configs
+            .filter((config) => config.last_status === 'failed')
+            .map((config) => `${config.site_name ?? `站点 ${config.site_id}`}：${config.last_message ?? '未知错误'}`)
+            .join('；')}
+          action={
+            <Button size="small" type="link" onClick={() => void checkIntegrity()}>数据体检</Button>
+          }
+        />
+      )}
 
       {configs.length === 0 ? (
         <Typography.Text type="secondary">尚未配置共享目录备份，请先选择站点并点击「共享目录设置」。</Typography.Text>
@@ -366,6 +484,51 @@ export default function DataBackup() {
             <span>份</span>
           </Space>
         </Space>
+      </Modal>
+
+      <Modal
+        title="数据完整性体检"
+        open={integrityOpen}
+        onCancel={() => setIntegrityOpen(false)}
+        width={860}
+        footer={[
+          <Button key="close" onClick={() => setIntegrityOpen(false)}>关闭</Button>,
+          <Button
+            key="repair"
+            type="primary"
+            icon={<MedicineBoxOutlined />}
+            loading={integrityLoading}
+            disabled={!integrity || integrity.healthy}
+            onClick={() => void repairIntegrity()}
+          >
+            一键修复
+          </Button>,
+        ]}
+      >
+        {integrity?.healthy ? (
+          <Alert
+            type="success"
+            showIcon
+            message="数据完整性正常"
+            description="未发现外键不一致，备份校验应可正常通过。"
+          />
+        ) : (
+          <Space direction="vertical" size={12} style={{ width: '100%' }}>
+            <Alert
+              type="warning"
+              showIcon
+              message={`发现 ${integrity?.count ?? 0} 处外键不一致`}
+              description="这些孤儿引用通常来自历史数据写入，会导致备份快照校验失败。可点击「一键修复」自动清理；修复前会先预演并二次确认，不会删除主数据。"
+            />
+            <Table
+              rowKey={(row) => `${row.table}-${row.rowid}-${row.column}`}
+              size="small"
+              dataSource={integrity?.violations ?? []}
+              columns={violationColumns}
+              pagination={{ pageSize: 8 }}
+            />
+          </Space>
+        )}
       </Modal>
       </Card>
     </div>

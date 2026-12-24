@@ -1,7 +1,7 @@
 import { api } from './client'
 import type {
   DeleteCheck, Device, DeviceFormValues, DeviceList, DeviceInterface,
-  DeviceModel, Icon, ImportPreview, ImportResult, ImportTemplate, RdpCredentialInfo,
+  DeviceModel, Icon, IconDeleteResult, ImportPreview, ImportResult, ImportTemplate, RdpCredentialInfo,
   RdpSessionPayload, RdpSessionResult, Site, SiteDeleteCheck, SiteDetail,
 } from '@/types/assets'
 
@@ -29,6 +29,14 @@ export const assetsApi = {
       icon_ids: iconIds,
       category,
     }).then((r) => r.data),
+
+  /** 删除单个图标（解除设备/拓扑节点引用） */
+  removeIcon: (id: number) =>
+    api.delete<IconDeleteResult>(`/assets/icons/${id}`).then((r) => r.data),
+
+  /** 批量删除图标 */
+  removeIcons: (iconIds: number[]) =>
+    api.post<IconDeleteResult>('/assets/icons/batch-delete', { icon_ids: iconIds }).then((r) => r.data),
 
   sites: () => api.get<Site[]>('/assets/sites').then((r) => r.data),
   createSite: (data: { name: string; code?: string; description?: string }) =>

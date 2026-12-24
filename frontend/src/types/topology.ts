@@ -11,6 +11,8 @@ export interface Topology {
   description: string | null
   site_id: number | null
   current_version: number
+  /** 乐观锁修订号，每次变更递增 */
+  revision: number
   created_at: string
   updated_at: string
   node_count: number
@@ -254,10 +256,132 @@ export interface TopologyGenerateResult {
   applied: boolean
   created_nodes: number
   created_edges: number
+  revision?: number | null
+  auto_snapshot_version?: number | null
+  fallback_reason?: string | null
 }
 
 export interface TopologyGeneratePayload {
   description: string
   apply?: boolean
   replace?: boolean
+  expected_revision?: number
+}
+
+export interface DraftValidation {
+  valid: boolean
+  errors: string[]
+  warnings: string[]
+}
+
+export interface DraftDiff {
+  replace: boolean
+  added_nodes: string[]
+  removed_nodes: string[]
+  modified_nodes: string[]
+  added_edges: number
+  removed_edges: number
+  intro_changed: boolean
+}
+
+export interface TopologyDraftIn {
+  description: string
+  replace?: boolean
+  expected_revision?: number
+}
+
+export interface TopologyDraft {
+  id: number
+  topology_id: number
+  source: 'ai' | 'rule' | 'analysis'
+  description: string | null
+  status: 'pending' | 'applied' | 'discarded'
+  base_revision: number
+  replace: boolean
+  /** replace=整体重画草稿；patch=增量补丁草稿（对话式改进） */
+  mode?: 'replace' | 'patch'
+  created_at: string
+  applied_at: string | null
+  summary: string
+  model: string | null
+  fallback_reason?: string | null
+  nodes: GeneratedTopoNode[]
+  edges: GeneratedTopoEdge[]
+  intro: TopologyIntro | null
+  /** 补丁草稿的操作摘要 */
+  operation_summaries?: string[]
+  validation: DraftValidation
+  diff: DraftDiff
+}
+
+/** AI 助手会话 */
+export interface TopologyAiSession {
+  id: number
+  topology_id: number
+  title: string
+  base_revision: number
+  created_at: string
+  updated_at: string
+}
+
+/** AI 助手消息（payload 含分析结论、补丁与校验结果） */
+export interface TopologyAiMessage {
+  id: number
+  session_id: number
+  role: 'user' | 'assistant' | 'system'
+  content: string
+  payload: {
+    analysis?: string
+    /** patch=增量补丁；replace=整体重绘 */
+    mode?: 'patch' | 'replace'
+    operations?: Array<Record<string, unknown>>
+    operation_summaries?: string[]
+    dropped?: string[]
+    errors?: string[]
+    warnings?: string[]
+    draft_id?: number | null
+    source?: 'ai' | 'rule'
+    model?: string | null
+    fallback_reason?: string | null
+    stale_base?: boolean
+  }
+  base_revision: number
+  created_at: string
+}
+
+/** 对话请求 */
+export interface TopologyAiChatPayload {
+  message: string
+  session_id?: number
+  expected_revision?: number
+}
+
+/** 对话响应 */
+export interface TopologyAiChatResult {
+  session_id: number
+  session_title: string
+  messages: TopologyAiMessage[]
+  analysis: string
+  mode?: 'patch' | 'replace'
+  operations: Array<Record<string, unknown>>
+  operation_summaries: string[]
+  dropped: string[]
+  errors: string[]
+  warnings: string[]
+  draft_id: number | null
+  source: 'ai' | 'rule'
+  model: string | null
+  fallback_reason: string | null
+  stale_base?: boolean
+  message_id: number | null
+  revision: number
+}
+
+export interface DraftApplyResult {
+  draft_id: number
+  created_nodes: number
+  created_edges: number
+  revision: number
+  auto_snapshot_version: number | null
+  message: string
 }

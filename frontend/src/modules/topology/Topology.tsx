@@ -1,3 +1,4 @@
+
 import { useCallback, useEffect, useState } from 'react'
 import {
   Button, Card, Col, Empty, Form, Input, List, message, Modal,
@@ -14,9 +15,8 @@ import TopologyCanvas from './TopologyCanvas'
 import NodePropertyPanel from './NodePropertyPanel'
 import DeviceInterfacePanel from './DeviceInterfacePanel'
 import TopologyAnalysisDrawer from './TopologyAnalysisDrawer'
-import TopologyAiDrawer from './TopologyAiDrawer'
+import TopologyChatDrawer from './TopologyChatDrawer'
 import TopologyCheckDrawer from './TopologyCheckDrawer'
-import AiAssistant from '@/components/AiAssistant'
 import DeviceTerminalDrawer from '@/modules/remote/DeviceTerminalDrawer'
 
 interface RemoteWindow {
@@ -41,7 +41,7 @@ export default function Topology() {
   const [interfaceTarget, setInterfaceTarget] = useState<TopoNode | null>(null)
   const [versions, setVersions] = useState<Array<{ id: number; version: number; description: string | null; created_at: string }>>([])
   const [analysisOpen, setAnalysisOpen] = useState(false)
-  const [aiDrawerOpen, setAiDrawerOpen] = useState(false)
+  const [chatOpen, setChatOpen] = useState(false)
   const [checkOpen, setCheckOpen] = useState(false)
   const [focusNode, setFocusNode] = useState<{ nodeId: number; token: number } | null>(null)
   const [autoLayoutToken, setAutoLayoutToken] = useState(0)
@@ -227,10 +227,10 @@ export default function Topology() {
             </Button>
             <Button
               icon={<RobotOutlined />}
-              onClick={() => setAiDrawerOpen(true)}
+              onClick={() => setChatOpen(true)}
               disabled={!current}
             >
-              AI 生成拓扑
+              AI 助手
             </Button>
             <Button
               icon={<SafetyCertificateOutlined />}
@@ -239,7 +239,6 @@ export default function Topology() {
             >
               设计体检
             </Button>
-            <AiAssistant module="topology" contextId={current?.id ?? null} />
             <Button icon={<SaveOutlined />} onClick={saveVersion} disabled={!current}>保存版本</Button>
             <Button icon={<HistoryOutlined />} onClick={openVersions} disabled={!current}>版本历史</Button>
             <Button icon={<DownloadOutlined />} onClick={exportJson} disabled={!current}>导出 JSON</Button>
@@ -282,6 +281,7 @@ export default function Topology() {
               topoId={current.id}
               node={selectedNode}
               edge={selectedEdge}
+              nodes={nodes}
               icons={icons}
               onChanged={loadCanvasData}
               onDeleted={() => { setSelectedNodeId(null); setSelectedEdgeId(null) }}
@@ -401,10 +401,10 @@ export default function Topology() {
       )}
 
       {current && (
-        <TopologyAiDrawer
-          open={aiDrawerOpen}
+        <TopologyChatDrawer
+          open={chatOpen}
           topoId={current.id}
-          onClose={() => setAiDrawerOpen(false)}
+          onClose={() => setChatOpen(false)}
           onApplied={async () => {
             await loadCanvasData()
             loadTopologies()

@@ -46,16 +46,30 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def init_db() -> None:
-    """建表与轻量列升级（开发环境使用；生产以 Alembic 迁移为准）。"""
-    from app import models  # noqa: F401  确保模型被注册
+    """以 Alembic 基线统一建表与 schema 升级，再执行历史数据修复。"""
+    from app.core.config import PROJECT_ROOT
 
-    Base.metadata.create_all(bind=engine)
-    _ensure_columns()
+    alembic_ini = PROJECT_ROOT / "backend" / "alembic.ini"
+    if alembic_ini.is_file():
+        from alembic import command
+        from alembic.config import Config
+
+        cfg = Config(str(alembic_ini))
+        cfg.set_main_option("script_location", str(alembic_ini.parent / "alembic"))
+        command.upgrade(cfg, "head")
+    else:
+        from app import models  # noqa: F401  确保模型被注册
+
+        Base.metadata.create_all(bind=engine)
+        _ensure_columns()
+    # 历史数据去重/约束修复与 schema 版本无关，启动时幂等执行
+    _migrate_arp_probe_configs_device_nullable()
+    _migrate_arp_probe_records_dedupe()
 
 
-def _ensure_columns() -> None:
-    """为旧版本数据库补充新增列，避免重建导致数据丢失。"""
-    required = {
+# 旧版本数据库新增列清单；(table, column) -> SQLite DDL。
+# Alembic 基线迁移与启动补列共用此清单，避免两处漂移。
+REQUIRED_COLUMNS: dict[str, dict[str, str]] = {
         "devices": {
             "icon_id": "INTEGER REFERENCES icon_registry(id) ON DELETE SET NULL",
             "management_url": "VARCHAR(255)",
@@ -141,6 +155,7 @@ def _ensure_columns() -> None:
         },
         "topologies": {
             "design_intro": "TEXT",
+            "revision": "INTEGER NOT NULL DEFAULT 1",
         },
         "topology_edges": {
             "line_style": "VARCHAR(16) NOT NULL DEFAULT 'straight'",
@@ -158,9 +173,13 @@ def _ensure_columns() -> None:
             "pjl_password_nonce": "VARCHAR(128)",
             "pjl_password_key_source": "VARCHAR(32)",
         },
-    }
+}
+
+
+def _ensure_columns() -> None:
+    """为旧版本数据库补充新增列，避免重建导致数据丢失。"""
     with engine.begin() as conn:
-        for table, columns in required.items():
+        for table, columns in REQUIRED_COLUMNS.items():
             existing = {row[1] for row in conn.exec_driver_sql(f"PRAGMA table_info({table})")}
             for name, ddl in columns.items():
                 if name not in existing:

@@ -71,6 +71,12 @@ data/rdp_gateway.key
 data/credentials/*
 !data/credentials/.gitkeep
 
+# ---------- 运行时数据目录兜底（data 下除占位文件外一律不入库） ----------
+data/*
+!data/backups/
+!data/credentials/
+!data/logs/
+
 # ---------- 数据库（含 WAL/SHM 旁路文件） ----------
 *.db
 *.db-shm
@@ -91,6 +97,11 @@ data/backups/*
 # ---------- 运行时上传的打印机驱动（体积大且属于用户数据） ----------
 resources/printers/drivers/*
 !resources/printers/drivers/.gitkeep
+
+# ---------- 运行时生成的用户数据：平面图、打印机安装包与二维码 ----------
+resources/floorplans/*
+resources/printers/packages/*
+resources/printers/qr/*
 
 # ---------- 临时日志与 PID ----------
 *.log

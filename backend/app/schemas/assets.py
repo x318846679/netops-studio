@@ -52,6 +52,22 @@ class IconMoveResult(BaseModel):
     category: str
 
 
+class IconBatchDeleteRequest(BaseModel):
+    """批量删除图标。"""
+
+    icon_ids: list[int] = Field(min_length=1)
+
+
+class IconDeleteResult(BaseModel):
+    """删除图标结果：同时说明解除了多少设备/节点/型号的图标关联。"""
+
+    deleted: int
+    detached_devices: int = 0
+    detached_topology_nodes: int = 0
+    detached_device_models: int = 0
+    removed_files: int = 0
+
+
 class SiteOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

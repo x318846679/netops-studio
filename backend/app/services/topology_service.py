@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.core.errors import ConflictError, NotFoundError
+from app.core.errors import ConflictError, NotFoundError, RevisionConflictError
 from app.models.assets import Device, DeviceInterface, IconRegistry
 from app.models.network import (
     Link,
@@ -36,6 +36,23 @@ def _get_topology(db: Session, topo_id: int) -> Topology:
     if topo is None:
         raise NotFoundError(f"拓扑不存在：{topo_id}")
     return topo
+
+
+def check_revision(db: Session, topo_id: int, expected_revision: int | None) -> Topology:
+    """乐观锁校验：客户端携带旧 revision 时拒绝覆盖。"""
+    topo = _get_topology(db, topo_id)
+    current = int(topo.revision or 1)
+    if expected_revision is not None and int(expected_revision) != current:
+        raise RevisionConflictError(expected_revision, current)
+    return topo
+
+
+def bump_revision(db: Session, topo_id: int) -> int:
+    """拓扑发生任何变更后递增 revision。"""
+    topo = _get_topology(db, topo_id)
+    topo.revision = int(topo.revision or 1) + 1
+    db.flush()
+    return topo.revision
 
 
 def list_topologies(db: Session, category: str | None = None) -> list[Topology]:
@@ -79,7 +96,7 @@ def update_topology(db: Session, topo_id: int, payload: TopologyUpdate) -> Topol
         )
     for key, value in data.items():
         setattr(topo, key, value)
-    db.flush()
+    bump_revision(db, topo_id)
     return topo
 
 
@@ -213,6 +230,7 @@ def create_node(db: Session, topo_id: int, payload: NodeCreate) -> TopologyNode:
     node = TopologyNode(topology_id=topo_id, **data)
     db.add(node)
     db.flush()
+    bump_revision(db, topo_id)
     return node
 
 
@@ -261,6 +279,7 @@ def update_node(db: Session, topo_id: int, node_id: int, payload: NodeUpdate) ->
     for key, value in data.items():
         setattr(node, key, value)
     db.flush()
+    bump_revision(db, topo_id)
     return node
 
 
@@ -279,6 +298,7 @@ def delete_node(db: Session, topo_id: int, node_id: int) -> None:
     )
     db.delete(node)
     db.flush()
+    bump_revision(db, topo_id)
 
 
 # ---------- 边 ----------
@@ -370,6 +390,7 @@ def create_edge(db: Session, topo_id: int, payload: EdgeCreate) -> TopologyEdge:
     edge = TopologyEdge(topology_id=topo_id, **payload.model_dump())
     db.add(edge)
     db.flush()
+    bump_revision(db, topo_id)
     return edge
 
 
@@ -382,6 +403,7 @@ def update_edge(db: Session, topo_id: int, edge_id: int, payload: EdgeUpdate) ->
     for key, value in payload.model_dump(exclude_unset=True).items():
         setattr(edge, key, value)
     db.flush()
+    bump_revision(db, topo_id)
     return edge
 
 
@@ -393,6 +415,107 @@ def delete_edge(db: Session, topo_id: int, edge_id: int) -> None:
         raise NotFoundError("拓扑边不存在")
     db.delete(edge)
     db.flush()
+    bump_revision(db, topo_id)
+
+
+def bind_edge_ports(
+    db: Session,
+    topo_id: int,
+    edge_id: int,
+    source_interface_id: int | None,
+    target_interface_id: int | None,
+) -> TopologyEdge:
+    """端口级连接 MVP：为两端均为真实设备的连线绑定接口并校验端口占用。
+
+    已有链路时更新其端点接口；无链路时创建链路台账 + 两个端点，
+    使拓扑连线与链路/接口台账保持一致。
+    """
+    from app.schemas.links import EndpointCreate, LinkCreate
+    from app.services import link_service
+
+    edge = db.scalar(
+        select(TopologyEdge).where(TopologyEdge.id == edge_id, TopologyEdge.topology_id == topo_id)
+    )
+    if edge is None:
+        raise NotFoundError("拓扑边不存在")
+    src_node = db.get(TopologyNode, edge.source_node_id)
+    tgt_node = db.get(TopologyNode, edge.target_node_id)
+    if src_node is None or tgt_node is None or not src_node.device_id or not tgt_node.device_id:
+        raise ConflictError("端口级绑定仅适用于两端均关联真实设备的连线；示意设备请直接修改连线标签")
+
+    pairs = [
+        (src_node, source_interface_id, "A"),
+        (tgt_node, target_interface_id, "B"),
+    ]
+    iface_by_device: dict[int, DeviceInterface] = {}
+    for node, iface_id, _role in pairs:
+        if iface_id is None:
+            continue
+        iface = db.get(DeviceInterface, iface_id)
+        if iface is None:
+            raise NotFoundError(f"接口不存在：{iface_id}")
+        if iface.device_id != node.device_id:
+            raise ConflictError(f"接口「{iface.name}」不属于设备「{node.name}」")
+        occupied = db.scalar(
+            select(LinkEndpoint).where(
+                LinkEndpoint.interface_id == iface_id,
+                LinkEndpoint.link_id != (edge.link_id or -1),
+            )
+        )
+        if occupied is not None:
+            raise ConflictError(f"端口「{iface.name}」已被其他链路占用")
+        iface_by_device[node.device_id] = iface
+
+    if edge.link_id is None:
+        if len(iface_by_device) < 2:
+            raise ConflictError("创建端口级链路需要同时选择两端接口")
+        src_iface = iface_by_device[src_node.device_id]
+        tgt_iface = iface_by_device[tgt_node.device_id]
+        src_device = db.get(Device, src_node.device_id)
+        tgt_device = db.get(Device, tgt_node.device_id)
+        link_name = (
+            f"{(src_device.name if src_device else src_node.name)} {src_iface.name}"
+            f"至{(tgt_device.name if tgt_device else tgt_node.name)} {tgt_iface.name}"
+        )[:128]
+        if db.scalar(select(Link).where(Link.name == link_name)):
+            raise ConflictError(f"链路台账已存在相同链路：{link_name}")
+        link = link_service.create_link(db, LinkCreate(
+            name=link_name,
+            link_type="physical",
+            status="active",
+            endpoints=[
+                EndpointCreate(
+                    device_id=src_node.device_id, interface_id=src_iface.id, role="A",
+                ),
+                EndpointCreate(
+                    device_id=tgt_node.device_id, interface_id=tgt_iface.id, role="B",
+                ),
+            ],
+        ))
+        edge.link_id = link.id
+        edge.is_decorative = False
+        if edge.link_role == "auto":
+            edge.link_role = "physical"
+    else:
+        for node, iface_id, role in pairs:
+            endpoint = db.scalar(
+                select(LinkEndpoint).where(
+                    LinkEndpoint.link_id == edge.link_id,
+                    LinkEndpoint.device_id == node.device_id,
+                )
+            )
+            if endpoint is None:
+                db.add(LinkEndpoint(
+                    link_id=edge.link_id, device_id=node.device_id,
+                    interface_id=iface_id, role=role,
+                ))
+            else:
+                endpoint.interface_id = iface_id
+        edge.is_decorative = False
+
+    db.flush()
+    bump_revision(db, topo_id)
+    return edge
 
 
 # ---------- 快照 / 版本 / 导入导出 ----------
@@ -455,7 +578,7 @@ def save_version(db: Session, topo_id: int, description: str | None, user_id: in
     )
     db.add(version)
     topo.current_version = next_version
-    db.flush()
+    bump_revision(db, topo_id)
     return next_version
 
 
@@ -467,7 +590,10 @@ def list_versions(db: Session, topo_id: int) -> list[TopologyVersion]:
     ))
 
 
-def restore_version(db: Session, topo_id: int, version: int) -> TopologySnapshot:
+def restore_version(
+    db: Session, topo_id: int, version: int, user_id: int | None = None
+) -> TopologySnapshot:
+    """恢复历史版本，并生成新版本；历史版本始终保留可追溯。"""
     row = db.scalar(
         select(TopologyVersion).where(
             TopologyVersion.topology_id == topo_id, TopologyVersion.version == version
@@ -476,7 +602,9 @@ def restore_version(db: Session, topo_id: int, version: int) -> TopologySnapshot
     if row is None:
         raise NotFoundError(f"版本不存在：{version}")
     snapshot = TopologySnapshot.model_validate(json.loads(row.snapshot))
+    save_version(db, topo_id, "恢复前自动快照", user_id)
     apply_snapshot(db, topo_id, snapshot, reset_ids=True)
+    save_version(db, topo_id, f"恢复自 v{version}", user_id)
     return snapshot
 
 
@@ -516,3 +644,4 @@ def apply_snapshot(db: Session, topo_id: int, snapshot: TopologySnapshot, reset_
         data["target_node_id"] = target
         db.add(TopologyEdge(topology_id=topo_id, **data))
     db.flush()
+    bump_revision(db, topo_id)

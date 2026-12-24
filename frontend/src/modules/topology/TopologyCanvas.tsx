@@ -7,7 +7,7 @@ import { Button, Empty, Input, message, Modal, Select, Space, Tag, Tooltip } fro
 import {
   ZoomInOutlined, ZoomOutOutlined, AimOutlined, ApartmentOutlined,
   ReloadOutlined, SaveOutlined, ExportOutlined, DesktopOutlined, ApiOutlined, DeleteOutlined,
-  EditOutlined, AppstoreOutlined, PlusOutlined, EyeOutlined, EyeInvisibleOutlined, FileTextOutlined,
+  EditOutlined, PlusOutlined, EyeOutlined, EyeInvisibleOutlined, FileTextOutlined,
 } from '@ant-design/icons'
 import { topologyApi } from '@/api/topology'
 import { assetsApi } from '@/api/assets'
@@ -19,6 +19,8 @@ import {
   edgeLineWidth, edgeStatusTone, effectiveNodeLayer, parseBandwidthMbps, resolveEdgeRole,
 } from './topologyDesign'
 import { exportTopologyPng } from './topologyExport'
+import TopologyConfigDrawer from './TopologyConfigDrawer'
+import { diffTopologyElements } from './topologySync'
 
 interface Props {
   topoId: number
@@ -48,7 +50,6 @@ interface Props {
 const NODE_W = 132
 // 卡片需要容纳「图标 + 名称 + IP/状态」，高度过小会让标签外溢到卡片之间被相邻节点遮挡
 const NODE_H = 104
-const GRID_SIZE = 20
 const DEFAULT_GROUP_W = 320
 const DEFAULT_GROUP_H = 220
 const MIN_GROUP_W = 60
@@ -140,9 +141,6 @@ export default function TopologyCanvas({
   const [devicePickerOpen, setDevicePickerOpen] = useState(false)
   const [devices, setDevices] = useState<Device[]>([])
   const [deviceKeyword, setDeviceKeyword] = useState('')
-  const [pointPickerOpen, setPointPickerOpen] = useState(false)
-  const [pointName, setPointName] = useState('')
-  const [pointIconId, setPointIconId] = useState<number | null>(null)
   const [freeDeviceOpen, setFreeDeviceOpen] = useState(false)
   const [freeName, setFreeName] = useState('')
   const [freeType, setFreeType] = useState('switch')
@@ -673,7 +671,28 @@ export default function TopologyCanvas({
         },
       })),
     ]
-    cy.json({ elements })
+    // 增量渲染：按稳定 ID 只提交变化元素，避免全量 cy.json 重建导致大图卡顿与状态丢失
+    const currentElements = cy.elements().map((el) => ({
+      group: el.isNode() ? 'nodes' as const : 'edges' as const,
+      data: { ...el.data() },
+      position: el.isNode() ? { ...el.position() } : undefined,
+    })) as ElementDefinition[]
+    const diff = diffTopologyElements(currentElements, elements)
+    cy.batch(() => {
+      if (diff.removeIds.length) {
+        const removeSet = new Set(diff.removeIds)
+        cy.remove(cy.elements().filter((el) => removeSet.has(el.id())))
+      }
+      if (diff.add.length) cy.add(diff.add)
+      for (const item of diff.updateData) {
+        const el = cy.getElementById(item.id)
+        if (el.length) el.data(item.data)
+      }
+      for (const pos of diff.updatePosition) {
+        const el = cy.getElementById(pos.id)
+        if (el.length) el.position({ x: pos.x, y: pos.y })
+      }
+    })
     if (selectedId !== null) {
       cy.getElementById(`n${selectedId}`).select()
     }
@@ -868,121 +887,6 @@ export default function TopologyCanvas({
   }
   runAutoLayoutRef.current = runAutoLayout
 
-  // 一键整理：把设备/点位按当前所在区域分组，在各自房间内网格排布并调整区域尺寸
-  const tidyLayout = async () => {
-    const cy = cyRef.current
-    if (!cy || nodes.length === 0) return
-    const groups = nodes.filter((n) => n.is_group)
-    const terminals = nodes.filter((n) => !n.is_group)
-
-    // 按节点中心点判断归属区域（取包含它的最小区域）
-    const owner = new Map<number, TopoNode | null>()
-    terminals.forEach((t) => {
-      const pos = cy.getElementById(`n${t.id}`).position()
-      const containers = groups.filter((g) => {
-        const gp = cy.getElementById(`n${g.id}`).position()
-        const gw = g.width ?? DEFAULT_GROUP_W
-        const gh = g.height ?? DEFAULT_GROUP_H
-        return Math.abs(pos.x - gp.x) <= gw / 2 && Math.abs(pos.y - gp.y) <= gh / 2
-      }).sort((a, b) => {
-        const area = (g: TopoNode) => (g.width ?? DEFAULT_GROUP_W) * (g.height ?? DEFAULT_GROUP_H)
-        return area(a) - area(b)
-      })
-      owner.set(t.id, containers[0] ?? null)
-    })
-
-    const positions = new Map<number, { x: number; y: number }>()
-    const sizes = new Map<number, { width: number; height: number }>()
-    const snap = (v: number) => Math.round(v / GRID_SIZE) * GRID_SIZE
-    const padX = 24
-    const padTop = 44
-    const gapX = 16
-    const gapY = 16
-
-    groups.forEach((g) => {
-      const members = terminals.filter((t) => owner.get(t.id)?.id === g.id)
-      const cols = Math.max(1, Math.min(6, Math.ceil(Math.sqrt(members.length || 1))))
-      const rows = Math.ceil(members.length / cols)
-      const gp = cy.getElementById(`n${g.id}`).position()
-      // 区域收缩贴合内容，避免大框里只塞几个设备、留一大片空白
-      const needW = members.length
-        ? Math.max(MIN_GROUP_W, cols * NODE_W + (cols - 1) * gapX + padX * 2)
-        : (g.width ?? DEFAULT_GROUP_W)
-      const needH = members.length
-        ? Math.max(MIN_GROUP_H, padTop + rows * NODE_H + (rows - 1) * gapY + padX)
-        : (g.height ?? DEFAULT_GROUP_H)
-      const newW = snap(needW)
-      const newH = snap(needH)
-      sizes.set(g.id, { width: newW, height: newH })
-      // 以区域中心为锚点收缩，设备从新边界内开始排布
-      const left = gp.x - newW / 2
-      const top = gp.y - newH / 2
-      members.forEach((t, i) => {
-        const col = i % cols
-        const row = Math.floor(i / cols)
-        positions.set(t.id, {
-          x: snap(left + padX + NODE_W / 2 + col * (NODE_W + gapX)),
-          y: snap(top + padTop + NODE_H / 2 + row * (NODE_H + gapY)),
-        })
-      })
-    })
-
-    // 未归入任何区域的节点整齐排到区域下方
-    const orphans = terminals.filter((t) => owner.get(t.id) === null)
-    if (orphans.length) {
-      const bottom = groups.length
-        ? Math.max(...groups.map((g) => {
-          const gp = cy.getElementById(`n${g.id}`).position()
-          return gp.y + (sizes.get(g.id)?.height ?? g.height ?? DEFAULT_GROUP_H) / 2
-        }))
-        : 0
-      const cols = Math.max(1, Math.min(6, Math.ceil(Math.sqrt(orphans.length))))
-      const leftX = groups.length
-        ? Math.min(...groups.map((g) => cy.getElementById(`n${g.id}`).position().x - (g.width ?? DEFAULT_GROUP_W) / 2))
-        : 0
-      orphans.forEach((t, i) => {
-        positions.set(t.id, {
-          x: snap(leftX + padX + NODE_W / 2 + (i % cols) * (NODE_W + gapX)),
-          y: snap(bottom + 60 + NODE_H / 2 + Math.floor(i / cols) * (NODE_H + gapY)),
-        })
-      })
-    }
-
-    // 立即更新画布，避免等父组件刷新期间区域已缩小、设备还在旧位置
-    cy.batch(() => {
-      nodes.forEach((n) => {
-        const cyNode = cy.getElementById(`n${n.id}`)
-        if (cyNode.empty()) return
-        const pos = positions.get(n.id)
-        const size = sizes.get(n.id)
-        if (pos) cyNode.position(pos)
-        if (size) {
-          cyNode.data({ width: size.width, height: size.height })
-          cyNode.style({ width: size.width, height: size.height })
-        }
-      })
-    })
-    refreshOverlays()
-
-    message.loading({ content: '正在整理布局...', key: 'tidy' })
-    try {
-      await Promise.all(nodes.map((n) => {
-        const pos = positions.get(n.id)
-        const size = sizes.get(n.id)
-        const payload: Record<string, number> = {}
-        if (pos) { payload.pos_x = pos.x; payload.pos_y = pos.y }
-        if (size) { payload.width = size.width; payload.height = size.height }
-        return Object.keys(payload).length
-          ? topologyApi.updateNode(topoId, n.id, payload) : Promise.resolve()
-      }))
-      message.success({ content: '布局已整理并保存', key: 'tidy' })
-      onChanged()
-      window.setTimeout(() => cy.fit(undefined, 60), 80)
-    } catch (e) {
-      message.error({ content: apiErrorMessage(e), key: 'tidy' })
-    }
-  }
-
   const openDevicePicker = () => {
     assetsApi.devices({ page: 1, page_size: 200 }).then((r) => setDevices(r.items))
     setDevicePickerOpen(true)
@@ -1010,28 +914,6 @@ export default function TopologyCanvas({
         pos_y: 200,
       })
       message.success('区域已添加，可拖动四角拉伸并双击重命名')
-      await onChanged()
-      onSelectNode(created.id)
-    } catch (e) { message.error(apiErrorMessage(e)) }
-  }
-
-  const terminalIcons = icons.filter((i) => i.category === 'terminal' || i.file_path.startsWith('terminal/'))
-
-  const openPointPicker = () => {
-    setPointIconId(terminalIcons[0]?.id ?? null)
-    setPointName('')
-    setPointPickerOpen(true)
-  }
-
-  const addPointNode = async () => {
-    const name = pointName.trim() || '终端点位'
-    try {
-      const created = await topologyApi.addNode(topoId, {
-        node_type: 'point', name, icon_id: pointIconId,
-        pos_x: 260 + Math.random() * 180, pos_y: 180 + Math.random() * 120,
-      })
-      message.success(`已添加终端点位「${name}」`)
-      setPointPickerOpen(false)
       await onChanged()
       onSelectNode(created.id)
     } catch (e) { message.error(apiErrorMessage(e)) }
@@ -1216,7 +1098,7 @@ export default function TopologyCanvas({
         topoVersion,
         intro,
       })
-      message.success('拓扑图片已导出（含图例、拓扑说明与配置清单附录）')
+      message.success('拓扑图片已导出（含图例、拓扑说明与配置手册附录）')
     } catch (e) {
       message.error(e instanceof Error ? e.message : '导出失败')
     } finally {
@@ -1251,11 +1133,9 @@ export default function TopologyCanvas({
           <Tooltip title="缩小"><Button size="small" icon={<ZoomOutOutlined />} onClick={() => cyRef.current?.zoom({ level: (cyRef.current?.zoom() ?? 1) / 1.2, renderedPosition: { x: 400, y: 300 } })} /></Tooltip>
           <Tooltip title="适应画布"><Button size="small" icon={<AimOutlined />} onClick={() => cyRef.current?.fit(undefined, 60)} /></Tooltip>
           <Tooltip title="自动布局 (ELK)"><Button size="small" icon={<ApartmentOutlined />} onClick={() => void runAutoLayout()} /></Tooltip>
-          <Tooltip title="按区域整理终端，网格对齐"><Button size="small" icon={<AppstoreOutlined />} onClick={() => void tidyLayout()}>整理布局</Button></Tooltip>
           <Button size="small" icon={<ReloadOutlined />} onClick={openDevicePicker}>添加设备</Button>
           <Button size="small" icon={<PlusOutlined />} onClick={openFreeDeviceModal}>添加示意设备</Button>
           <Button size="small" onClick={addGroupNode}>添加区域</Button>
-          <Button size="small" onClick={openPointPicker}>添加点位</Button>
           <Button size="small" type={linkingMode ? 'primary' : 'default'} onClick={startLinking}>连线</Button>
           <Button size="small" icon={<SaveOutlined />} onClick={onSave}>保存</Button>
           <Button
@@ -1264,7 +1144,7 @@ export default function TopologyCanvas({
             onClick={() => setConfigListOpen(true)}
             disabled={!nodes.some((n) => !n.is_group && (n.config_note ?? '').trim())}
           >
-            配置清单
+            配置手册
           </Button>
           <Tooltip title={legendOpen ? '隐藏图例' : '显示图例'}>
             <Button
@@ -1283,7 +1163,7 @@ export default function TopologyCanvas({
       )}
       {!linkingMode && (
         <div style={{ position: 'absolute', top: 52, left: 8, zIndex: 10, background: 'rgba(255,255,255,.92)', border: '1px solid #d9d9d9', padding: '4px 10px', borderRadius: 4, fontSize: 12, color: '#595959' }}>
-          区域=房间（始终在最底层），点位=终端；拖好位置后点「整理布局」可自动网格对齐，Shift 框选可整体移动
+          区域=房间（始终在最底层），点位=终端；Shift 框选可整体移动
         </div>
       )}
       <div style={{ position: 'relative', flex: 1, minHeight: 0, width: '100%' }}>
@@ -1571,49 +1451,6 @@ export default function TopologyCanvas({
         </div>
       </Modal>
 
-      <Modal
-        title="添加终端点位"
-        open={pointPickerOpen}
-        onCancel={() => setPointPickerOpen(false)}
-        onOk={() => void addPointNode()}
-        okText="添加"
-        cancelText="取消"
-        width={520}
-      >
-        <div style={{ marginBottom: 12 }}>
-          <div style={{ marginBottom: 4, fontSize: 12, color: '#595959' }}>点位名称（如：前台 PC-01、3 楼摄像头）</div>
-          <Input
-            value={pointName}
-            maxLength={128}
-            placeholder="留空则使用「终端点位」"
-            onChange={(e) => setPointName(e.target.value)}
-            onPressEnter={() => void addPointNode()}
-          />
-        </div>
-        <div style={{ marginBottom: 8, fontSize: 12, color: '#595959' }}>选择图标</div>
-        {terminalIcons.length ? (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 8 }}>
-            {terminalIcons.map((icon) => (
-              <div
-                key={icon.id}
-                onClick={() => setPointIconId(icon.id)}
-                style={{
-                  display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4,
-                  padding: '10px 4px', cursor: 'pointer', borderRadius: 6,
-                  border: `2px solid ${pointIconId === icon.id ? '#1668dc' : '#f0f0f0'}`,
-                  background: pointIconId === icon.id ? '#e6f4ff' : '#fff',
-                }}
-              >
-                <img src={iconUrl(icon.file_path)} alt="" style={{ width: 34, height: 34, objectFit: 'contain' }} />
-                <span style={{ fontSize: 11, textAlign: 'center' }}>{icon.name_zh ?? icon.icon_id}</span>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <Empty description="未找到终端图标，请先在图标管理中导入终端图标" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-        )}
-      </Modal>
-
       <Modal title="选择连线方式" open={linkPickerOpen} onCancel={() => { setLinkPickerOpen(false); setPendingLink(null) }} footer={null} width={520}>
         <div style={{ marginBottom: 12 }}>
           <Button type="primary" block onClick={() => confirmLink(null)}>创建装饰连线（不关联链路）</Button>
@@ -1637,42 +1474,19 @@ export default function TopologyCanvas({
         </div>
       </Modal>
 
-      <Modal
-        title="设备建议配置清单"
+      <TopologyConfigDrawer
         open={configListOpen}
-        onCancel={() => setConfigListOpen(false)}
-        footer={null}
-        width={680}
-      >
-        <div style={{ maxHeight: '62vh', overflowY: 'auto' }}>
-          {nodes
-            .filter((n) => !n.is_group && (n.config_note ?? '').trim())
-            .map((n) => {
-              const parts = (n.config_note ?? '').split(/[；;]\s*/).map((s) => s.trim()).filter(Boolean)
-              return (
-                <div key={n.id} style={{ padding: '10px 4px', borderBottom: '1px solid #f0f0f0' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
-                    <Tag color="blue" style={{ marginInlineEnd: 0 }}>{n.name}</Tag>
-                    {n.device_ip && <span style={{ fontSize: 12, color: '#8c8c8c' }}>{n.device_ip}</span>}
-                    {n.zone && <span style={{ fontSize: 12, color: '#8c8c8c' }}>· {n.zone}</span>}
-                  </div>
-                  {parts.length > 1 ? (
-                    <ol style={{ margin: 0, paddingLeft: 20, fontSize: 13, lineHeight: 1.8, color: '#262626' }}>
-                      {parts.map((part, index) => <li key={`${part}-${index}`}>{part}</li>)}
-                    </ol>
-                  ) : (
-                    <div style={{ fontSize: 13, lineHeight: 1.8, color: '#262626', whiteSpace: 'pre-wrap' }}>
-                      {n.config_note}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-        </div>
-        <div style={{ marginTop: 12, fontSize: 11, color: '#888' }}>
-          为保持图面整洁，建议配置不在设备旁直接展示；选中设备可在右侧属性面板编辑，导出 PNG 时配置清单会附在图纸末尾。
-        </div>
-      </Modal>
+        nodes={nodes}
+        onClose={() => setConfigListOpen(false)}
+        onLocate={(nodeId) => {
+          const cy = cyRef.current
+          const el = cy?.getElementById(`n${nodeId}`)
+          if (el && el.length) {
+            cy?.animate({ center: { eles: el }, zoom: Math.max(cy.zoom(), 1) }, { duration: 250 })
+          }
+          onSelectNode(nodeId)
+        }}
+      />
     </div>
   )
 }

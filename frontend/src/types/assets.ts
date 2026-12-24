@@ -12,6 +12,14 @@ export interface Icon {
   source: string
 }
 
+export interface IconDeleteResult {
+  deleted: number
+  detached_devices: number
+  detached_topology_nodes: number
+  detached_device_models: number
+  removed_files: number
+}
+
 export interface Site {
   id: number
   name: string

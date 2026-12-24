@@ -68,6 +68,45 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _foreign_key_details(con: sqlite3.Connection) -> list[str]:
+    """列出外键不一致明细：哪张表的哪一行、指向哪张表、哪一列。
+
+    PRAGMA foreign_key_check 返回 (table, rowid, parent, fkid)；
+    这里补充外键定义与实际缺失值，让报错可直接定位、可自助修复。
+    """
+    details: list[str] = []
+    for table, rowid, parent, fkid in con.execute("PRAGMA foreign_key_check"):
+        column = ""
+        missing = None
+        try:
+            for fk in con.execute(f'PRAGMA foreign_key_list("{table}")'):
+                if int(fk[0]) != int(fkid):
+                    continue
+                column = str(fk[3])
+                parent_column = str(fk[4])
+                break
+            if column:
+                cursor = con.execute(
+                    f'SELECT "{column}" FROM "{table}" WHERE rowid = ?', (rowid,)
+                )
+                row = cursor.fetchone()
+                value = row[0] if row else None
+                if value is not None:
+                    exists = con.execute(
+                        f'SELECT 1 FROM "{parent}" WHERE id = ?', (value,)
+                    ).fetchone()
+                    if exists is None:
+                        missing = value
+        except sqlite3.DatabaseError:
+            missing = None
+        label = f"{table}.{column or '未知列'} 行 {rowid}"
+        if missing is not None:
+            details.append(f"{label} 指向 {parent} 中不存在的 id={missing}")
+        else:
+            details.append(f"{label} 指向 {parent} 不一致")
+    return details
+
+
 def _validate_database(path: Path) -> None:
     """还原/备份前校验 SQLite 文件，避免把损坏文件送到共享目录或覆盖运行库。"""
     if not path.exists() or path.stat().st_size == 0:
@@ -79,7 +118,15 @@ def _validate_database(path: Path) -> None:
             raise ConflictError(f"备份文件完整性校验失败：{result[0] if result else '未知错误'}")
         foreign_keys = list(con.execute("PRAGMA foreign_key_check"))
         if foreign_keys:
-            raise ConflictError(f"备份文件存在 {len(foreign_keys)} 处外键不一致")
+            details = _foreign_key_details(con)
+            head = f"备份文件存在 {len(foreign_keys)} 处外键不一致"
+            # 最多展示 5 条明细，其余折叠，避免错误信息过长
+            shown = "；".join(details[:5])
+            more = f"（另有 {len(details) - 5} 处）" if len(details) > 5 else ""
+            raise ConflictError(
+                f"{head}：{shown}{more}。"
+                "可在「数据备份 → 数据完整性体检」中查看明细并一键修复"
+            )
     except sqlite3.DatabaseError as exc:
         raise ConflictError(f"备份文件不是有效的 SQLite 数据库：{exc}") from exc
     finally:

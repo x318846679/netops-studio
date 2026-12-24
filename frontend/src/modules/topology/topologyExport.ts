@@ -6,7 +6,7 @@
  */
 import type { Core } from 'cytoscape'
 import type { TopoNode, TopologyIntro } from '../../types/topology'
-import { effectiveNodeLayer } from './topologyDesign'
+import { CONFIG_CATEGORIES, groupConfigsByLayer } from './topologyConfig'
 
 const NODE_W = 132
 const NODE_H = 104
@@ -184,18 +184,28 @@ export async function buildTopologyExportCanvas(
     ? 36 + introSections.reduce((sum, s) => sum + 28 + s.lines.length * introLineH + introSectionGap, 0)
     : 0
 
-  // 设备建议配置清单（放在图纸末尾，避免压在设备旁）
-  const configLineH = 22
-  const configEntries = nodes
-    .filter((n) => !n.is_group && (n.config_note ?? '').trim())
-    .sort((a, b) => effectiveNodeLayer(a) - effectiveNodeLayer(b) || a.name.localeCompare(b.name, 'zh-CN'))
-    .map((n) => {
-      const title = `${n.name}${n.device_ip ? `（${n.device_ip}）` : ''}`
-      const lines = wrapLines(measureCtx, (n.config_note ?? '').trim(), pageW - margin * 2 - 20)
-      return { title, lines }
-    })
-  const configH = configEntries.length
-    ? 48 + configEntries.reduce((sum, entry) => sum + 26 + entry.lines.length * configLineH + 8, 0)
+  // 设备建议配置手册（按网络层级与配置类别结构化排版，放在图纸末尾）
+  const configLineH = 21
+  const configTextOffset = 108
+  const configWrapW = pageW - margin * 2 - configTextOffset
+  const configGroups = groupConfigsByLayer(nodes).map((group) => ({
+    title: group.title,
+    entries: group.entries.map((entry) => ({
+      title: `${entry.node.name}${entry.node.device_ip ? `（${entry.node.device_ip}）` : ''}${entry.node.zone ? ` · ${entry.node.zone}` : ''}`,
+      items: entry.items.map((item) => ({
+        category: CONFIG_CATEGORIES[item.category].label,
+        lines: wrapLines(measureCtx, item.text, configWrapW),
+      })),
+    })),
+  }))
+  const configH = configGroups.length
+    ? 54 + configGroups.reduce(
+      (sum, g) => sum + 34 + g.entries.reduce(
+        (s, e) => s + 30 + e.items.reduce((si, it) => si + it.lines.length * configLineH + 8, 0) + 10,
+        0,
+      ),
+      0,
+    ) + 10
     : 0
 
   const legendY = graphY + imgH + 28
@@ -364,8 +374,8 @@ export async function buildTopologyExportCanvas(
     }
   }
 
-  // 设备建议配置清单（附录）
-  if (configEntries.length) {
+  // 设备建议配置手册（附录：按层级分组 + 类别标签 + 编号条目）
+  if (configGroups.length) {
     ctx.strokeStyle = '#e8e8e8'
     ctx.lineWidth = 1
     ctx.beginPath()
@@ -374,18 +384,40 @@ export async function buildTopologyExportCanvas(
     ctx.stroke()
     ctx.fillStyle = '#1f2329'
     ctx.font = `bold 16px ${FONT}`
-    ctx.fillText('设备建议配置清单', margin, configY + 26)
-    let cursorY = configY + 26 + 28
-    for (const entry of configEntries) {
-      ctx.fillStyle = '#1668dc'
-      ctx.font = `bold 14px ${FONT}`
-      ctx.fillText(entry.title, margin, cursorY)
-      cursorY += 26
-      ctx.fillStyle = '#595959'
-      ctx.font = `13px ${FONT}`
-      for (const line of entry.lines) {
-        ctx.fillText(line, margin + 10, cursorY)
-        cursorY += configLineH
+    ctx.fillText('设备建议配置手册', margin, configY + 28)
+    ctx.fillStyle = '#8c8c8c'
+    ctx.font = `12px ${FONT}`
+    ctx.fillText(`共 ${configGroups.reduce((n, g) => n + g.entries.length, 0)} 台设备`, pageW - margin - 90, configY + 28)
+
+    let cursorY = configY + 56
+    for (const group of configGroups) {
+      // 层级分组标题
+      ctx.fillStyle = '#1677ff'
+      ctx.fillRect(margin, cursorY - 13, 4, 15)
+      ctx.fillStyle = '#1f2329'
+      ctx.font = `bold 15px ${FONT}`
+      ctx.fillText(group.title, margin + 10, cursorY)
+      cursorY += 28
+
+      for (const entry of group.entries) {
+        ctx.fillStyle = '#262626'
+        ctx.font = `bold 13.5px ${FONT}`
+        ctx.fillText(entry.title, margin + 14, cursorY)
+        cursorY += 24
+        for (const item of entry.items) {
+          const firstLineY = cursorY
+          ctx.fillStyle = '#8c8c8c'
+          ctx.font = `11px ${FONT}`
+          ctx.fillText(item.category, margin + 22, firstLineY - 1)
+          ctx.fillStyle = '#434343'
+          ctx.font = `13px ${FONT}`
+          for (const line of item.lines) {
+            ctx.fillText(line, margin + configTextOffset, cursorY)
+            cursorY += configLineH
+          }
+          cursorY += 8
+        }
+        cursorY += 10
       }
       cursorY += 8
     }

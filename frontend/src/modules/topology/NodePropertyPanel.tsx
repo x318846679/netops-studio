@@ -1,12 +1,12 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Button, Card, Descriptions, Empty, Form, Input, InputNumber, Modal, Select, Space, Tag, message } from 'antd'
-import { ApiOutlined, DeleteOutlined, DesktopOutlined } from '@ant-design/icons'
+import { ApiOutlined, DeleteOutlined, DesktopOutlined, LinkOutlined } from '@ant-design/icons'
 import { topologyApi } from '@/api/topology'
 import { printersApi } from '@/api/printers'
 import { apiErrorMessage } from '@/api/client'
 import type { TopoEdge, TopoNode } from '@/types/topology'
 import { EDGE_LINK_ROLES } from '@/types/topology'
-import type { Icon } from '@/types/assets'
+import type { DeviceInterface, Icon } from '@/types/assets'
 import type { Printer } from '@/types/printers'
 
 const VIRTUAL_DEVICE_TYPES = [
@@ -26,6 +26,7 @@ interface Props {
   topoId: number
   node: TopoNode | null
   edge: TopoEdge | null
+  nodes?: TopoNode[]
   icons?: Icon[]
   onChanged: () => void
   onDeleted?: () => void
@@ -34,11 +35,16 @@ interface Props {
 }
 
 export default function NodePropertyPanel({
-  topoId, node, edge, icons = [], onChanged, onDeleted, onRemoteLogin, onShowInterfaces,
+  topoId, node, edge, nodes = [], icons = [], onChanged, onDeleted, onRemoteLogin, onShowInterfaces,
 }: Props) {
   const [form] = Form.useForm()
   const [saving, setSaving] = useState(false)
   const [printers, setPrinters] = useState<Printer[]>([])
+  const [sourceIfaces, setSourceIfaces] = useState<DeviceInterface[]>([])
+  const [targetIfaces, setTargetIfaces] = useState<DeviceInterface[]>([])
+  const [sourceIfaceId, setSourceIfaceId] = useState<number | null>(null)
+  const [targetIfaceId, setTargetIfaceId] = useState<number | null>(null)
+  const [portsSaving, setPortsSaving] = useState(false)
   const isPoint = !!node && node.node_type === 'point'
   const isPrinter = !!node && node.node_type === 'printer'
   const isVirtual = !!node && !node.is_group && node.node_type === 'device' && !node.device_id
@@ -53,6 +59,53 @@ export default function NodePropertyPanel({
   useEffect(() => {
     printersApi.list().then(setPrinters).catch(() => setPrinters([]))
   }, [])
+
+  const srcNode = edge ? nodes.find((n) => n.id === edge.source_node_id) : null
+  const tgtNode = edge ? nodes.find((n) => n.id === edge.target_node_id) : null
+  const canBindPorts = !!(edge && srcNode?.device_id && tgtNode?.device_id)
+
+  useEffect(() => {
+    if (!edge || !canBindPorts) {
+      setSourceIfaces([])
+      setTargetIfaces([])
+      setSourceIfaceId(null)
+      setTargetIfaceId(null)
+      return
+    }
+    let alive = true
+    void Promise.all([
+      topologyApi.nodeInterfaces(topoId, edge.source_node_id),
+      topologyApi.nodeInterfaces(topoId, edge.target_node_id),
+    ]).then(([s, t]) => {
+      if (!alive) return
+      setSourceIfaces(s.items)
+      setTargetIfaces(t.items)
+      setSourceIfaceId(s.items.find((i) => i.name === edge.source_port)?.id ?? null)
+      setTargetIfaceId(t.items.find((i) => i.name === edge.target_port)?.id ?? null)
+    }).catch(() => {
+      if (!alive) return
+      setSourceIfaces([])
+      setTargetIfaces([])
+    })
+    return () => { alive = false }
+  }, [edge, canBindPorts, topoId])
+
+  const savePorts = async () => {
+    if (!edge) return
+    setPortsSaving(true)
+    try {
+      await topologyApi.bindEdgePorts(topoId, edge.id, {
+        source_interface_id: sourceIfaceId,
+        target_interface_id: targetIfaceId,
+      })
+      message.success(sourceIfaceId && targetIfaceId ? '端口级连接已绑定并同步链路台账' : '端口绑定已更新')
+      onChanged()
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    } finally {
+      setPortsSaving(false)
+    }
+  }
 
   useEffect(() => {
     if (node) {
@@ -197,7 +250,7 @@ export default function NodePropertyPanel({
             <Form.Item
               name="config_note"
               label="建议网络配置"
-              tooltip="显示在画布设备旁的配置标注，例如 VLAN/网关/路由协议/安全策略"
+              tooltip="汇总在工具栏「配置手册」中，支持按层级查看、分类展示、搜索与复制；例如 VLAN/网关/路由协议/安全策略"
             >
               <Input.TextArea
                 rows={4}
@@ -327,11 +380,61 @@ export default function NodePropertyPanel({
             <Select options={EDGE_LINK_ROLES} />
           </Form.Item>
           <Form.Item name="notes" label="备注"><Input.TextArea rows={3} /></Form.Item>
-          <Space direction="vertical" size={8} style={{ width: '100%' }}>
-            <Button type="primary" block loading={saving} onClick={saveEdge}>保存属性</Button>
-            <Button danger block icon={<DeleteOutlined />} onClick={deleteEdge}>删除连线</Button>
-          </Space>
         </Form>
+        {edge && (
+          <div style={{ borderTop: '1px solid #f0f0f0', paddingTop: 12, marginTop: 4 }}>
+            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 8 }}>
+              <LinkOutlined style={{ marginRight: 6, color: '#1677ff' }} />
+              端口级连接
+            </div>
+            {canBindPorts ? (
+              <>
+                <Select
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  style={{ width: '100%', marginBottom: 8 }}
+                  placeholder="选择起点设备接口"
+                  value={sourceIfaceId}
+                  onChange={setSourceIfaceId}
+                  options={sourceIfaces.map((i) => ({
+                    value: i.id,
+                    label: `${i.name}${i.description ? ` · ${i.description}` : ''}`,
+                  }))}
+                />
+                <Select
+                  allowClear
+                  showSearch
+                  optionFilterProp="label"
+                  style={{ width: '100%', marginBottom: 8 }}
+                  placeholder="选择终点设备接口"
+                  value={targetIfaceId}
+                  onChange={setTargetIfaceId}
+                  options={targetIfaces.map((i) => ({
+                    value: i.id,
+                    label: `${i.name}${i.description ? ` · ${i.description}` : ''}`,
+                  }))}
+                />
+                <Button
+                  block
+                  icon={<LinkOutlined />}
+                  loading={portsSaving}
+                  onClick={() => void savePorts()}
+                >
+                  绑定端口（校验占用并同步链路台账）
+                </Button>
+              </>
+            ) : (
+              <div style={{ fontSize: 11, color: '#8c8c8c' }}>
+                仅两端均关联真实设备的连线支持端口级绑定；示意设备可在「备注」中填写端口标签。
+              </div>
+            )}
+          </div>
+        )}
+        <Space direction="vertical" size={8} style={{ width: '100%', marginTop: 12 }}>
+          <Button type="primary" block loading={saving} onClick={saveEdge}>保存属性</Button>
+          <Button danger block icon={<DeleteOutlined />} onClick={deleteEdge}>删除连线</Button>
+        </Space>
       </Card>
     )
   }

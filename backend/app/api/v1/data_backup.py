@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, require_permission
@@ -11,9 +12,45 @@ from app.schemas.backups import (
     BackupRecordOut, BackupRunOut, BackupRunRequest, RestoreOut, RestoreRequest,
     SiteBackupConfigOut, SiteBackupConfigUpdate,
 )
-from app.services import data_backup_service
+from app.services import data_backup_service, data_integrity_service
 
 router = APIRouter(prefix="/data-backup", tags=["数据备份"])
+
+
+class IntegrityRepairIn(BaseModel):
+    """外键修复请求：apply=False 时仅预演，不修改数据。"""
+
+    apply: bool = False
+
+
+@router.get("/integrity", summary="数据完整性体检（外键一致性检查）")
+def check_integrity(
+    _user: User = Depends(require_permission("backup:read")),
+) -> dict[str, object]:
+    return data_integrity_service.check_integrity()
+
+
+@router.post("/integrity/repair", summary="修复外键不一致（默认预演）")
+def repair_integrity(
+    payload: IntegrityRepairIn,
+    user: User = Depends(require_permission("backup:write")),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    result = data_integrity_service.repair_integrity(dry_run=not payload.apply)
+    log_action(
+        db, "system.data_backup.integrity.repair",
+        user_id=user.id, username=user.username,
+        target_type="database", target_id=None,
+        after={
+            "applied": payload.apply,
+            "repaired": result.get("repaired"),
+            "planned": result.get("planned"),
+            "remaining": result.get("remaining"),
+            "safety_backup_path": result.get("safety_backup_path"),
+        },
+    )
+    db.commit()
+    return result
 
 
 @router.get("/configs", response_model=list[SiteBackupConfigOut], summary="站点备份配置列表")

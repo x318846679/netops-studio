@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.config import PROJECT_ROOT
@@ -87,6 +87,65 @@ def move_icons_category(db: Session, icon_ids: list[int], category: str) -> int:
         icon.category = target
     db.flush()
     return len(icons)
+
+
+def delete_icons(db: Session, icon_ids: list[int]) -> dict[str, int]:
+    """删除图标并解除设备/拓扑节点/设备型号的引用。
+
+    - 上传的自定义图标同时清理磁盘文件；注册表内置图标仅删除数据库记录，
+      保留原始文件以便后续重新导入。
+    - 引用方置空而不是删除资产，避免误删设备台账。
+    """
+    ids = list(dict.fromkeys(int(x) for x in icon_ids if x is not None))
+    if not ids:
+        return {
+            "deleted": 0, "detached_devices": 0,
+            "detached_topology_nodes": 0, "detached_device_models": 0, "removed_files": 0,
+        }
+    icons = list(db.scalars(select(IconRegistry).where(IconRegistry.id.in_(ids))))
+    if not icons:
+        return {
+            "deleted": 0, "detached_devices": 0,
+            "detached_topology_nodes": 0, "detached_device_models": 0, "removed_files": 0,
+        }
+    found_ids = [icon.id for icon in icons]
+    detached_devices = db.execute(
+        update(Device).where(Device.icon_id.in_(found_ids)).values(icon_id=None)
+    ).rowcount or 0
+    detached_nodes = db.execute(
+        update(TopologyNode).where(TopologyNode.icon_id.in_(found_ids)).values(icon_id=None)
+    ).rowcount or 0
+    detached_models = db.execute(
+        update(DeviceModel).where(DeviceModel.default_icon_id.in_(found_ids)).values(default_icon_id=None)
+    ).rowcount or 0
+
+    icons_root = (PROJECT_ROOT / "resources" / "icons").resolve()
+    removed_files = 0
+    for icon in icons:
+        if icon.source == "upload" and icon.file_path:
+            target = (icons_root / icon.file_path).resolve()
+            if icons_root in target.parents and target.is_file():
+                try:
+                    target.unlink()
+                    removed_files += 1
+                except OSError:
+                    pass
+        db.delete(icon)
+    db.flush()
+    return {
+        "deleted": len(icons),
+        "detached_devices": int(detached_devices),
+        "detached_topology_nodes": int(detached_nodes),
+        "detached_device_models": int(detached_models),
+        "removed_files": removed_files,
+    }
+
+
+def delete_icon(db: Session, icon_id: int) -> dict[str, int]:
+    result = delete_icons(db, [icon_id])
+    if result["deleted"] == 0:
+        raise NotFoundError(f"图标不存在：{icon_id}")
+    return result
 
 
 def import_icons_from_registry(db: Session) -> dict[str, int]:

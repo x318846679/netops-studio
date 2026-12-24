@@ -19,6 +19,8 @@ from app.schemas.assets import (
     DeviceModelOut,
     DeviceOut,
     DeviceUpdate,
+    IconBatchDeleteRequest,
+    IconDeleteResult,
     IconImportResult,
     IconMoveRequest,
     IconMoveResult,
@@ -123,6 +125,32 @@ def move_icons_category(
                after={"count": updated, "category": payload.category, "icon_ids": payload.icon_ids})
     db.commit()
     return IconMoveResult(updated=updated, category=payload.category.strip())
+
+
+@router.delete("/icons/{icon_id}", response_model=IconDeleteResult, summary="删除图标")
+def delete_icon(
+    icon_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("device:write")),
+) -> IconDeleteResult:
+    result = asset_service.delete_icon(db, icon_id)
+    log_action(db, "icon.delete", user_id=user.id, username=user.username,
+               target_type="icon_registry", target_id=icon_id, after=result)
+    db.commit()
+    return IconDeleteResult(**result)
+
+
+@router.post("/icons/batch-delete", response_model=IconDeleteResult, summary="批量删除图标")
+def batch_delete_icons(
+    payload: IconBatchDeleteRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("device:write")),
+) -> IconDeleteResult:
+    result = asset_service.delete_icons(db, payload.icon_ids)
+    log_action(db, "icon.batch_delete", user_id=user.id, username=user.username,
+               target_type="icon_registry", after={**result, "icon_ids": payload.icon_ids})
+    db.commit()
+    return IconDeleteResult(**result)
 
 
 # ---------- 站点 ----------

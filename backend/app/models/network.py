@@ -1,8 +1,11 @@
 """IPAM / 链路 / 拓扑 / 配置备份 / 审计模型。"""
 from __future__ import annotations
 
+from datetime import datetime
+
 from sqlalchemy import (
     Boolean,
+    DateTime,
     ForeignKey,
     Index,
     Integer,
@@ -205,6 +208,8 @@ class Topology(Base, TimestampMixin):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     site_id: Mapped[int | None] = mapped_column(ForeignKey("sites.id", ondelete="SET NULL"), nullable=True)
     current_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    # 乐观锁修订号：每次变更递增，避免并发覆盖
+    revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     # 演示拓扑的专业介绍（JSON：principle/scenarios/key_points），由 AI 生成时写入
     design_intro: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -284,6 +289,71 @@ class TopologyVersion(Base, TimestampMixin):
     snapshot: Mapped[str] = mapped_column(Text, nullable=False)
     description: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+
+class TopologyDraft(Base, TimestampMixin):
+    """AI/自动分析生成的待审核变更草稿。
+
+    确认前不写入正式拓扑、资产或 IPAM；确认时检查 base_revision 并事务性应用。
+    """
+
+    __tablename__ = "topology_drafts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    topology_id: Mapped[int] = mapped_column(
+        ForeignKey("topologies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # ai / rule / analysis
+    source: Mapped[str] = mapped_column(String(16), default="ai", nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 完整草稿载荷：nodes/edges/intro/summary/source/model
+    draft_json: Mapped[str] = mapped_column(Text, nullable=False)
+    # 规则校验与设计体检结果（JSON）
+    validation_result: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # pending / applied / discarded
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False, index=True)
+    base_revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    replace: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    applied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TopologyAiSession(Base, TimestampMixin):
+    """拓扑 AI 助手会话：保存多轮对话上下文，支持持续分析与改进。"""
+
+    __tablename__ = "topology_ai_sessions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    topology_id: Mapped[int] = mapped_column(
+        ForeignKey("topologies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(128), default="新会话", nullable=False)
+    # 最近一次对话所使用的拓扑修订号，便于判断上下文是否过期
+    base_revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+
+class TopologyAiMessage(Base, TimestampMixin):
+    """拓扑 AI 助手单条消息（用户提问或助手回复）。"""
+
+    __tablename__ = "topology_ai_messages"
+    __table_args__ = (Index("ix_topology_ai_messages_session", "session_id", "id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("topology_ai_sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    # user / assistant / system
+    role: Mapped[str] = mapped_column(String(16), default="user", nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    # 助手回复附带的结构化结果：分析结论、增量补丁、引用草稿 ID
+    payload: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 本轮对话时的拓扑修订号，用于识别上下文漂移
+    base_revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
 
 
 class DeviceConfigBackup(Base, TimestampMixin):
@@ -439,7 +509,8 @@ class BackupRecord(Base, TimestampMixin):
 
 __all__ = [
     "Vrf", "Vlan", "IpPrefix", "IpAddress", "Link", "LinkEndpoint", "LinkFault",
-    "Topology", "TopologyNode", "TopologyEdge", "TopologyVersion",
+    "Topology", "TopologyNode", "TopologyEdge", "TopologyVersion", "TopologyDraft",
+    "TopologyAiSession", "TopologyAiMessage",
     "DeviceConfigBackup", "CollectionTask", "CollectionResult", "AuditLog",
     "SiteBackupConfig", "BackupRecord",
 ]

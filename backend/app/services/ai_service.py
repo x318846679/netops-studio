@@ -711,31 +711,109 @@ def call_model(
         raise AppError("AI_PROVIDER_ERROR", "大模型服务返回了无效 JSON", 502) from exc
 
     try:
-        answer = str(data["choices"][0]["message"]["content"]).strip()
+        choice = data["choices"][0]
+        message = choice["message"]
+        answer = str(message.get("content") or "").strip()
     except (KeyError, IndexError, TypeError) as exc:
         raise AppError("AI_PROVIDER_ERROR", "大模型服务响应缺少 choices[0].message.content", 502) from exc
     if not answer:
+        # 推理型模型会先输出 reasoning_content；若 max_tokens 不足会在推理阶段耗尽，
+        # 这时 content 为空且 finish_reason=length，必须给出可操作提示而非笼统空回答。
+        if message.get("reasoning_content") or choice.get("finish_reason") == "length":
+            raise AppError(
+                "AI_PROVIDER_ERROR",
+                "大模型推理已耗尽输出额度，尚未生成正文；请在设置中调大 max_tokens 后重试",
+                502,
+            )
         raise AppError("AI_PROVIDER_ERROR", "大模型服务返回了空回答", 502)
     usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
     return answer, usage
 
 
+def call_model_with_retry(
+    config: dict[str, Any],
+    api_key: str,
+    messages: list[dict[str, str]],
+    *,
+    min_tokens: int = 4096,
+    max_attempts: int = 3,
+    token_ceiling: int = 32768,
+) -> tuple[str, dict[str, Any] | None]:
+    """调用大模型；推理耗尽输出额度时自动提升 max_tokens 重试。
+
+    推理型模型会先输出思维链，若 max_tokens 不足会在推理阶段耗尽，
+    此时正文为空且 finish_reason=length。此时自动按 2 倍额度重试，
+    免去用户手工修改设置。
+    """
+    tokens = max(int(config.get("max_tokens") or 0), min_tokens)
+    last_error: Exception | None = None
+    for attempt in range(max_attempts):
+        call_config = dict(config)
+        call_config["max_tokens"] = min(tokens, token_ceiling)
+        try:
+            return call_model(call_config, api_key, messages)
+        except AppError as exc:
+            last_error = exc
+            # 仅对「推理耗尽额度」类错误升额重试，其余错误直接抛出
+            if exc.code != "AI_PROVIDER_ERROR" or "输出额度" not in exc.message:
+                raise
+            if call_config["max_tokens"] >= token_ceiling:
+                raise
+            tokens = min(tokens * 2, token_ceiling)
+            logger.info(
+                "大模型推理耗尽输出额度，提升 max_tokens 至 %d 后重试（第 %d 次）",
+                tokens, attempt + 1,
+            )
+    if last_error is not None:
+        raise last_error
+    raise AppError("AI_PROVIDER_ERROR", "大模型服务调用失败", 502)
+
+
 def _parse_json_object(answer: str) -> dict[str, Any] | None:
     """容忍 Markdown 代码围栏与前后解释文字，只取第一个完整 JSON 对象。"""
-    text = answer.strip()
+    text = (answer or "").strip()
     if text.startswith("```"):
         text = text.strip("`").strip()
         if text.lower().startswith("json"):
             text = text[4:].strip()
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        return None
     try:
-        data = json.loads(text[start:end + 1])
+        whole = json.loads(text)
+        if isinstance(whole, dict):
+            return whole
     except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
+        pass
+    start = text.find("{")
+    while start >= 0:
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(text)):
+            char = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+                continue
+            if char == '"':
+                in_string = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    snippet = text[start:index + 1]
+                    try:
+                        data = json.loads(snippet)
+                        if isinstance(data, dict):
+                            return data
+                    except ValueError:
+                        pass
+                    break
+        start = text.find("{", start + 1)
+    return None
 
 
 def structured_assist(

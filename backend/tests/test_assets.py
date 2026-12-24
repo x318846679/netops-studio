@@ -544,6 +544,88 @@ def test_spa_fallback_missing_dist_is_actionable(monkeypatch, tmp_path):
     assert resp2.path == dist / "index.html"
 
 
+def test_delete_icon_single_and_batch_detaches_references(client: TestClient):
+    """图标删除：解除设备/拓扑节点引用、清理上传文件、支持批量删除。"""
+    from app.core.config import PROJECT_ROOT
+
+    headers = _auth(client)
+    created_ids: list[int] = []
+    device_id: int | None = None
+    topo_id: int | None = None
+    try:
+        uploaded = client.post(
+            "/api/v1/assets/icons/upload", headers=headers,
+            files={"file": ("del_test_icon.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>", "image/svg+xml")},
+            data={"category": "other", "name_zh": "待删除图标"},
+        )
+        assert uploaded.status_code == 200, uploaded.text
+        icon = uploaded.json()
+        created_ids.append(icon["id"])
+        icon_file = PROJECT_ROOT / "resources" / "icons" / icon["file_path"]
+        assert icon_file.is_file()
+
+        device = client.post(
+            "/api/v1/assets/devices", headers=headers,
+            json={"name": "引用待删图标的设备", "device_type": "switch", "icon_id": icon["id"]},
+        )
+        assert device.status_code == 200, device.text
+        device_id = device.json()["id"]
+        assert device.json()["icon"] and device.json()["icon"]["id"] == icon["id"]
+
+        topo_id = client.post(
+            "/api/v1/topology", headers=headers, json={"name": "图标删除测试拓扑"},
+        ).json()["id"]
+        node = client.post(
+            f"/api/v1/topology/{topo_id}/nodes", headers=headers,
+            json={"node_type": "device", "name": "示意节点", "icon_id": icon["id"]},
+        )
+        assert node.status_code == 200, node.text
+
+        deleted = client.delete(f"/api/v1/assets/icons/{icon['id']}", headers=headers)
+        assert deleted.status_code == 200, deleted.text
+        body = deleted.json()
+        assert body["deleted"] == 1
+        assert body["detached_devices"] == 1
+        assert body["detached_topology_nodes"] == 1
+        assert body["removed_files"] == 1
+        assert not icon_file.exists()
+
+        # 引用已解除，设备与节点仍保留
+        refreshed = client.get(f"/api/v1/assets/devices/{device_id}", headers=headers)
+        assert refreshed.status_code == 200, refreshed.text
+        assert refreshed.json()["icon"] is None
+        nodes = client.get(f"/api/v1/topology/{topo_id}/nodes", headers=headers).json()
+        assert nodes[0]["icon_id"] is None
+        assert all(i["id"] != icon["id"] for i in client.get("/api/v1/assets/icons", headers=headers).json())
+
+        # 重复删除返回 404
+        assert client.delete(f"/api/v1/assets/icons/{icon['id']}", headers=headers).status_code == 404
+
+        # 批量删除
+        for idx in (1, 2):
+            resp = client.post(
+                "/api/v1/assets/icons/upload", headers=headers,
+                files={"file": (f"del_batch_icon_{idx}.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>", "image/svg+xml")},
+                data={"category": "other", "name_zh": f"批量删除图标{idx}"},
+            )
+            created_ids.append(resp.json()["id"])
+        batch = client.post(
+            "/api/v1/assets/icons/batch-delete", headers=headers,
+            json={"icon_ids": created_ids[1:]},
+        )
+        assert batch.status_code == 200, batch.text
+        assert batch.json()["deleted"] == 2
+        assert batch.json()["removed_files"] == 2
+        assert client.post(
+            "/api/v1/assets/icons/batch-delete", headers=headers, json={"icon_ids": []},
+        ).status_code == 422
+    finally:
+        if topo_id:
+            client.delete(f"/api/v1/topology/{topo_id}", headers=headers)
+        if device_id:
+            client.delete(f"/api/v1/assets/devices/{device_id}", headers=headers)
+
+
 def test_move_icon_category_batch_and_single(client: TestClient):
     """图标管理：单个图标转移分类、批量转移分类、非法参数校验。"""
     headers = _auth(client)

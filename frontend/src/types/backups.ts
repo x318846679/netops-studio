@@ -147,3 +147,43 @@ export interface RestoreResult {
   safety_backup_path: string
   message: string | null
 }
+
+/** 外键不一致明细（数据完整性体检） */
+export interface IntegrityViolation {
+  table: string
+  rowid: number
+  column: string
+  parent_table: string
+  parent_column: string
+  value: number | string | null
+  missing: number | string | null
+  on_delete: string
+}
+
+export interface IntegrityCheck {
+  healthy: boolean
+  count: number
+  violations: IntegrityViolation[]
+}
+
+/** 外键自愈计划与结果 */
+export interface IntegrityRepairAction {
+  action: 'set_null' | 'delete_child'
+  table: string
+  rowid: number
+  column: string
+  value: number | string | null
+  parent_table: string
+  on_delete: string
+}
+
+export interface IntegrityRepairResult {
+  healthy: boolean
+  repaired: number
+  planned: number
+  remaining?: number
+  actions: IntegrityRepairAction[]
+  /** 修复前自动保存的原始快照路径 */
+  safety_backup_path?: string
+  dry_run: boolean
+}

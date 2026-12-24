@@ -25,6 +25,7 @@ class TopologyOut(BaseModel):
     description: str | None
     site_id: int | None
     current_version: int
+    revision: int = 1
     created_at: datetime
     updated_at: datetime
     node_count: int = 0
@@ -199,6 +200,13 @@ class EdgeUpdate(BaseModel):
     notes: str | None = None
 
 
+class EdgePortsIn(BaseModel):
+    """端口级连接绑定：两端接口 ID；都传空表示仅解除端口绑定。"""
+
+    source_interface_id: int | None = None
+    target_interface_id: int | None = None
+
+
 class NodeSnapshot(NodeCreate):
     """带原始 ID 的节点快照，用于版本恢复时重建边的关系。"""
     id: int
@@ -242,6 +250,7 @@ class TopologyGenerateIn(BaseModel):
     description: str = Field(min_length=2, max_length=2000)
     apply: bool = True
     replace: bool = True
+    expected_revision: int | None = None
 
 
 class GeneratedNodeOut(BaseModel):
@@ -275,3 +284,124 @@ class TopologyGenerateOut(BaseModel):
     applied: bool = False
     created_nodes: int = 0
     created_edges: int = 0
+    revision: int | None = None
+    auto_snapshot_version: int | None = None
+    fallback_reason: str | None = None
+
+
+class DraftValidation(BaseModel):
+    """草稿规则校验与设计体检结果。"""
+
+    valid: bool = True
+    errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class DraftDiff(BaseModel):
+    """草稿相对当前拓扑的变更差异。"""
+
+    replace: bool = True
+    added_nodes: list[str] = Field(default_factory=list)
+    removed_nodes: list[str] = Field(default_factory=list)
+    modified_nodes: list[str] = Field(default_factory=list)
+    added_edges: int = 0
+    removed_edges: int = 0
+    intro_changed: bool = False
+
+
+class TopologyDraftIn(BaseModel):
+    """创建 AI 草稿预览请求（不修改正式拓扑）。"""
+
+    description: str = Field(min_length=2, max_length=2000)
+    replace: bool = True
+    expected_revision: int | None = None
+
+
+class TopologyDraftOut(BaseModel):
+    id: int
+    topology_id: int
+    source: str
+    description: str | None
+    status: str
+    base_revision: int
+    replace: bool
+    # replace=整体重画草稿；patch=增量补丁草稿（对话式改进）
+    mode: Literal["replace", "patch"] = "replace"
+    created_at: datetime
+    applied_at: datetime | None = None
+    summary: str
+    model: str | None = None
+    fallback_reason: str | None = None
+    nodes: list[GeneratedNodeOut] = Field(default_factory=list)
+    edges: list[GeneratedEdgeOut] = Field(default_factory=list)
+    intro: TopologyIntro | None = None
+    # 补丁草稿的操作摘要（如「新增节点：汇聚交换机-01」）
+    operation_summaries: list[str] = Field(default_factory=list)
+    validation: DraftValidation
+    diff: DraftDiff
+
+
+class DraftApplyResult(BaseModel):
+    draft_id: int
+    created_nodes: int
+    created_edges: int
+    revision: int
+    auto_snapshot_version: int | None = None
+    message: str
+
+
+# ---------------- 对话式拓扑 AI ----------------
+
+class TopologyAiSessionOut(BaseModel):
+    """AI 助手会话。"""
+
+    id: int
+    topology_id: int
+    title: str
+    base_revision: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class TopologyAiMessageOut(BaseModel):
+    """AI 助手消息。"""
+
+    id: int
+    session_id: int
+    role: Literal["user", "assistant", "system"]
+    content: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    base_revision: int
+    created_at: datetime
+
+
+class TopologyAiChatIn(BaseModel):
+    """对话请求：可在既有会话上继续追问。"""
+
+    message: str = Field(min_length=2, max_length=2000)
+    session_id: int | None = None
+    expected_revision: int | None = None
+
+
+class TopologyAiChatOut(BaseModel):
+    """对话响应：分析结论 + 增量补丁 + 待确认草稿。"""
+
+    session_id: int
+    session_title: str
+    messages: list[TopologyAiMessageOut] = Field(default_factory=list)
+    analysis: str = ""
+    # patch=增量补丁；replace=整体重绘
+    mode: Literal["patch", "replace"] = "patch"
+    operations: list[dict[str, Any]] = Field(default_factory=list)
+    operation_summaries: list[str] = Field(default_factory=list)
+    dropped: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    draft_id: int | None = None
+    source: Literal["ai", "rule"] = "rule"
+    model: str | None = None
+    fallback_reason: str | None = None
+    # 客户端携带的基线版本已过期（对话本身不受影响，仅提示）
+    stale_base: bool = False
+    message_id: int | None = None
+    revision: int = 1

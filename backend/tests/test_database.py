@@ -19,7 +19,7 @@ EXPECTED_TABLES = {
     "devices", "device_interfaces", "device_credentials", "device_sessions",
     "vrfs", "vlans", "ip_prefixes", "ip_addresses", "links", "link_endpoints",
     "link_faults", "topologies", "topology_nodes", "topology_edges",
-    "topology_versions", "device_config_backups", "collection_tasks",
+    "topology_versions", "topology_drafts", "device_config_backups", "collection_tasks",
     "collection_results", "audit_logs", "site_backup_configs", "backup_records",
 }
 

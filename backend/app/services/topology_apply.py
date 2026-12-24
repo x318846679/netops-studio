@@ -228,6 +228,7 @@ def apply_analysis(
                 created_addresses += 1
 
     db.flush()
+    topology_service.bump_revision(db, topo_id)
     parts = [
         f"新增节点 {created_nodes} 个",
         f"新增链路 {created_links} 条、连线 {created_edges} 条",
