@@ -1,7 +1,9 @@
 """图标与设备资产业务逻辑。"""
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +21,8 @@ from app.models.assets import (
     DeviceInterface,
     DeviceModel,
     DeviceSession,
+    BUILTIN_ICON_CATEGORIES,
+    IconCategory,
     IconRegistry,
     Rack,
     RackInstallation,
@@ -38,12 +42,104 @@ from app.schemas.assets import (
     DeviceCreate,
     DeviceDeleteCheck,
     DeviceUpdate,
+    IconCategoryOut,
     IconUpdate,
     InterfaceCreate,
     InterfaceUpdate,
     SiteDeleteCheck,
 )
 from app.services import interface_service
+
+
+# ---------- 图标分类 ----------
+
+def _sync_icon_categories(db: Session) -> None:
+    """幂等补齐内置分类及历史遗留的自定义分类，保证分类表与图标数据一致。"""
+    codes = set(db.scalars(select(IconCategory.code)).all())
+    for order, (code, name) in enumerate(BUILTIN_ICON_CATEGORIES):
+        if code not in codes:
+            db.add(IconCategory(code=code, name=name, builtin=True, sort_order=order))
+            codes.add(code)
+    used = set(db.scalars(select(IconRegistry.category).distinct()).all())
+    for category in used:
+        if category and category not in codes:
+            db.add(IconCategory(code=category, name=category, builtin=False, sort_order=100))
+            codes.add(category)
+    db.flush()
+
+
+def list_icon_categories(db: Session) -> list[IconCategoryOut]:
+    """返回全部分类（含空分类）及各自图标数量。"""
+    _sync_icon_categories(db)
+    counts = dict(db.execute(
+        select(IconRegistry.category, func.count()).group_by(IconRegistry.category)
+    ).all())
+    rows = list(db.scalars(select(IconCategory).order_by(IconCategory.sort_order, IconCategory.id)))
+    return [
+        IconCategoryOut(
+            id=row.id,
+            code=row.code,
+            name=row.name,
+            builtin=row.builtin,
+            sort_order=row.sort_order,
+            icon_count=int(counts.get(row.code, 0) or 0),
+        )
+        for row in rows
+    ]
+
+
+def validate_icon_category(db: Session, category: str) -> str:
+    """校验目标分类已存在；未知分类需先在图标管理中新增。"""
+    _sync_icon_categories(db)
+    exists = db.scalar(select(IconCategory.id).where(IconCategory.code == category))
+    if exists is None:
+        raise ConflictError(f"图标分类不存在：{category}，请先在「图标管理」中新增该分类")
+    return category
+
+
+def create_icon_category(db: Session, name: str, code: str | None = None) -> IconCategoryOut:
+    """新增自定义图标分类；code 留空时按名称生成稳定标识。"""
+    _sync_icon_categories(db)
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ConflictError("分类名称不能为空")
+    clean_code = (code or "").strip().lower()
+    if clean_code:
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", clean_code):
+            raise ConflictError("分类标识只能以小写字母开头，且仅含小写字母、数字与下划线")
+    else:
+        base = f"custom_{hashlib.sha1(clean_name.encode('utf-8')).hexdigest()[:8]}"
+        clean_code = base
+        suffix = 1
+        while db.scalar(select(IconCategory.id).where(IconCategory.code == clean_code)):
+            clean_code = f"{base}_{suffix}"
+            suffix += 1
+    if db.scalar(select(IconCategory.id).where(IconCategory.code == clean_code)):
+        raise ConflictError(f"分类标识已存在：{clean_code}")
+    if db.scalar(select(IconCategory.id).where(IconCategory.name == clean_name)):
+        raise ConflictError(f"分类名称已存在：{clean_name}")
+    row = IconCategory(code=clean_code, name=clean_name, builtin=False, sort_order=100)
+    db.add(row)
+    db.flush()
+    return IconCategoryOut(
+        id=row.id, code=row.code, name=row.name,
+        builtin=row.builtin, sort_order=row.sort_order, icon_count=0,
+    )
+
+
+def delete_icon_category(db: Session, code: str) -> None:
+    """删除自定义分类；内置分类及仍有图标的分类不可删除。"""
+    _sync_icon_categories(db)
+    row = db.scalar(select(IconCategory).where(IconCategory.code == code))
+    if row is None:
+        raise NotFoundError(f"图标分类不存在：{code}")
+    if row.builtin:
+        raise ConflictError(f"内置分类「{row.name}」不可删除")
+    used = db.scalar(select(func.count()).select_from(IconRegistry).where(IconRegistry.category == code)) or 0
+    if used:
+        raise ConflictError(f"分类「{row.name}」下仍有 {used} 个图标，请先转移后再删除")
+    db.delete(row)
+    db.flush()
 
 
 # ---------- 图标 ----------
@@ -65,7 +161,7 @@ def update_icon(db: Session, icon_id: int, payload: IconUpdate) -> IconRegistry:
         category = (data["category"] or "").strip()
         if not category:
             raise ConflictError("图标分类不能为空")
-        data["category"] = category
+        data["category"] = validate_icon_category(db, category)
     if "name_zh" in data and data["name_zh"] is not None:
         data["name_zh"] = data["name_zh"].strip() or None
     if "device_type" in data and data["device_type"] is not None:
@@ -81,6 +177,7 @@ def move_icons_category(db: Session, icon_ids: list[int], category: str) -> int:
     target = (category or "").strip()
     if not target:
         raise ConflictError("目标分类不能为空")
+    target = validate_icon_category(db, target)
     ids = list(dict.fromkeys(icon_ids))
     icons = list(db.scalars(select(IconRegistry).where(IconRegistry.id.in_(ids))))
     for icon in icons:
@@ -184,6 +281,7 @@ def import_icons_from_registry(db: Session) -> dict[str, int]:
         db.add(icon)
         created += 1
     db.flush()
+    _sync_icon_categories(db)
     # 唯一性兜底
     total = db.scalar(select(func.count()).select_from(IconRegistry)) or 0
     return {"created": created, "updated": updated, "skipped": skipped, "total": total}
@@ -194,6 +292,7 @@ def upload_icon(db: Session, upload: UploadFile, category: str, name_zh: str | N
     suffix = Path(upload.filename or "").suffix.lower()
     if suffix not in allowed:
         raise ConflictError(f"不支持的图标格式：{suffix}")
+    category = validate_icon_category(db, (category or "other").strip() or "other")
     category_dir = PROJECT_ROOT / "resources" / "icons" / category
     category_dir.mkdir(parents=True, exist_ok=True)
     icon_id = f"custom_{category}_{upload.filename}"

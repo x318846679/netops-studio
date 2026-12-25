@@ -355,6 +355,8 @@ class DraftApplyResult(BaseModel):
 class TopologyAiSessionOut(BaseModel):
     """AI 助手会话。"""
 
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     topology_id: int
     title: str
@@ -365,6 +367,8 @@ class TopologyAiSessionOut(BaseModel):
 
 class TopologyAiMessageOut(BaseModel):
     """AI 助手消息。"""
+
+    model_config = ConfigDict(from_attributes=True)
 
     id: int
     session_id: int

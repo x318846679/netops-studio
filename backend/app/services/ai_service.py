@@ -47,6 +47,8 @@ _MODULE_PERMISSION: dict[str, str] = {
 }
 
 _AI_KEY_LOCK = threading.RLock()
+# 记录最近一次 call_model 的 finish_reason（线程内），供 call_model_with_retry 判断输出是否被截断
+_LAST_FINISH_REASON = threading.local()
 _LOCAL_KEY_SOURCE = "local_keyfile"
 # Windows 文本模式会把 0x0A 改写为 0x0D0A，密钥写入必须使用二进制模式
 _O_BINARY = getattr(os, "O_BINARY", 0)
@@ -716,10 +718,12 @@ def call_model(
         answer = str(message.get("content") or "").strip()
     except (KeyError, IndexError, TypeError) as exc:
         raise AppError("AI_PROVIDER_ERROR", "大模型服务响应缺少 choices[0].message.content", 502) from exc
+    finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+    _LAST_FINISH_REASON.value = finish_reason
     if not answer:
         # 推理型模型会先输出 reasoning_content；若 max_tokens 不足会在推理阶段耗尽，
         # 这时 content 为空且 finish_reason=length，必须给出可操作提示而非笼统空回答。
-        if message.get("reasoning_content") or choice.get("finish_reason") == "length":
+        if message.get("reasoning_content") or finish_reason == "length":
             raise AppError(
                 "AI_PROVIDER_ERROR",
                 "大模型推理已耗尽输出额度，尚未生成正文；请在设置中调大 max_tokens 后重试",
@@ -736,34 +740,57 @@ def call_model_with_retry(
     messages: list[dict[str, str]],
     *,
     min_tokens: int = 4096,
-    max_attempts: int = 3,
+    max_attempts: int = 4,
     token_ceiling: int = 32768,
 ) -> tuple[str, dict[str, Any] | None]:
-    """调用大模型；推理耗尽输出额度时自动提升 max_tokens 重试。
+    """调用大模型；输出耗尽或被长度截断时自动提升 max_tokens 重试。
 
-    推理型模型会先输出思维链，若 max_tokens 不足会在推理阶段耗尽，
-    此时正文为空且 finish_reason=length。此时自动按 2 倍额度重试，
-    免去用户手工修改设置。
+    两种场景都会按 2 倍额度重试，免去用户手工修改设置：
+    1. 推理型模型先输出思维链，正文为空且 finish_reason=length；
+    2. 正文非空但 finish_reason=length（例如整图重绘 JSON 超过 max_tokens 被截断），
+       重试拿到完整 JSON，避免把半截输出返回给上层。
     """
     tokens = max(int(config.get("max_tokens") or 0), min_tokens)
     last_error: Exception | None = None
+    truncated_result: tuple[str, dict[str, Any] | None] | None = None
     for attempt in range(max_attempts):
         call_config = dict(config)
         call_config["max_tokens"] = min(tokens, token_ceiling)
+        _LAST_FINISH_REASON.value = None
         try:
-            return call_model(call_config, api_key, messages)
+            answer, usage = call_model(call_config, api_key, messages)
+            finish_reason = getattr(_LAST_FINISH_REASON, "value", None)
+            if finish_reason == "length":
+                truncated_result = (answer, usage)
+                if call_config["max_tokens"] >= token_ceiling or attempt >= max_attempts - 1:
+                    logger.warning(
+                        "大模型输出在 max_tokens=%d 下仍被截断，返回截断结果",
+                        call_config["max_tokens"],
+                    )
+                    return answer, usage
+                tokens = min(tokens * 2, token_ceiling)
+                logger.info(
+                    "大模型输出被长度截断（max_tokens=%d），提升至 %d 后重试（第 %d 次）",
+                    call_config["max_tokens"], tokens, attempt + 1,
+                )
+                continue
+            return answer, usage
         except AppError as exc:
             last_error = exc
             # 仅对「推理耗尽额度」类错误升额重试，其余错误直接抛出
             if exc.code != "AI_PROVIDER_ERROR" or "输出额度" not in exc.message:
                 raise
-            if call_config["max_tokens"] >= token_ceiling:
+            if call_config["max_tokens"] >= token_ceiling or attempt >= max_attempts - 1:
+                if truncated_result is not None:
+                    return truncated_result
                 raise
             tokens = min(tokens * 2, token_ceiling)
             logger.info(
                 "大模型推理耗尽输出额度，提升 max_tokens 至 %d 后重试（第 %d 次）",
                 tokens, attempt + 1,
             )
+    if truncated_result is not None:
+        return truncated_result
     if last_error is not None:
         raise last_error
     raise AppError("AI_PROVIDER_ERROR", "大模型服务调用失败", 502)

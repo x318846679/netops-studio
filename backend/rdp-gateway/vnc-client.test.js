@@ -475,9 +475,82 @@ test('ServerCutText 消息被正确跳过而不是中断会话', () => {
   client.on('cuttext', (c) => cuts.push(c.text))
 
   const text = Buffer.from('hello', 'utf8')
+  // ServerCutText：type(1) + 3 字节填充 + 长度(4) + 文本
   client._onData(Buffer.concat([
-    Buffer.from([3, 0, 0]), u32(text.length), text,
+    Buffer.from([3, 0, 0, 0]), u32(text.length), text,
   ]))
   assert.deepEqual(cuts, ['hello'])
   assert.equal(client._buffer.length, 0)
+
+  // 连续两次 ServerCutText（模拟复制 16 字符文本后紧跟下一条消息）不能错位
+  const longText = Buffer.from('0123456789abcdef', 'latin1')
+  client._onData(Buffer.concat([
+    Buffer.from([3, 0, 0, 0]), u32(longText.length), longText,
+    Buffer.from([2]), // ServerBell
+  ]))
+  assert.deepEqual(cuts, ['hello', '0123456789abcdef'])
+  assert.equal(client._buffer.length, 0)
+  assert.equal(client.closed, false)
+})
+
+test('sendCutText 生成符合 RFB 规范的 ClientCutText 消息', () => {
+  const writes = []
+  const client = new VNCClient({ host: '127.0.0.1' })
+  client.socket = { write(buf) { writes.push(Buffer.from(buf)) }, destroy() {} }
+  client.sendCutText('hello')
+  assert.equal(writes.length, 1)
+  const buf = writes[0]
+  assert.equal(buf[0], 6)
+  assert.equal(buf.readUInt32BE(4), 5)
+  assert.equal(buf.subarray(8).toString('latin1'), 'hello')
+})
+
+test('SetColourMapEntries 按规范偏移解析并跳过', () => {
+  const client = new VNCClient({ host: '127.0.0.1' })
+  client.width = 2
+  client.height = 2
+  client.framebuffer = Buffer.alloc(2 * 2 * 4)
+  client._state = 'update'
+  client.socket = { write() {}, setTimeout() {}, destroy() {} }
+  const msg = Buffer.alloc(6 + 2 * 6)
+  msg[0] = 1 // SetColourMapEntries
+  msg.writeUInt16BE(0, 2) // 起始色
+  msg.writeUInt16BE(2, 4) // 颜色数
+  client._onData(msg)
+  assert.equal(client._buffer.length, 0)
+  assert.equal(client.closed, false)
+})
+
+test('VNC 剪贴板中文编码：GBK 解码/编码与 UTF-8 兼容', () => {
+  const { decodeVncText, encodeVncCutText } = require('./vnc-client')
+  const gbk = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x41, 0x42]) // 中文AB (GBK)
+  assert.equal(decodeVncText(gbk), '中文AB')
+  const utf8 = Buffer.from('中文AB', 'utf8')
+  assert.equal(decodeVncText(utf8), '中文AB')
+  assert.equal(decodeVncText(Buffer.from('café', 'latin1')), 'café')
+
+  // 中文文本按 GBK 编码发送（中文 Windows 上 TightVNC/UltraVNC 的 ACP 行为）
+  const body = encodeVncCutText('中文AB')
+  assert.deepEqual([...body], [0xd6, 0xd0, 0xce, 0xc4, 0x41, 0x42])
+  // 纯 Latin-1 文本保持 ISO-8859-1
+  assert.equal(encodeVncCutText('café').toString('latin1'), 'café')
+})
+
+test('ServerCutText 中的 GBK 中文被正确解码并连续处理后续消息', () => {
+  const client = new VNCClient({ host: '127.0.0.1' })
+  client.width = 2
+  client.height = 2
+  client.framebuffer = Buffer.alloc(2 * 2 * 4)
+  client._state = 'update'
+  client.socket = { write() {}, setTimeout() {}, destroy() {} }
+  const cuts = []
+  client.on('cuttext', (c) => cuts.push(c.text))
+  const gbk = Buffer.from([0xd6, 0xd0, 0xce, 0xc4]) // 中文
+  client._onData(Buffer.concat([
+    Buffer.from([3, 0, 0, 0]), u32(gbk.length), gbk,
+    Buffer.from([2]), // ServerBell
+  ]))
+  assert.deepEqual(cuts, ['中文'])
+  assert.equal(client._buffer.length, 0)
+  assert.equal(client.closed, false)
 })

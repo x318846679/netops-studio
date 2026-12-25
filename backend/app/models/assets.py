@@ -44,6 +44,33 @@ class Room(Base, TimestampMixin):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+# 内置图标分类：前端筛选、图标提取脚本与分类表共享此口径
+BUILTIN_ICON_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("switch", "交换机"),
+    ("router", "路由器"),
+    ("firewall", "防火墙"),
+    ("server", "服务器"),
+    ("terminal", "终端"),
+    ("wireless", "无线"),
+    ("security", "安全"),
+    ("access", "接入"),
+    ("infrastructure", "云/公网"),
+    ("other", "自定义"),
+)
+
+
+class IconCategory(Base, TimestampMixin):
+    """图标分类定义：内置分类固定保留，用户可新增自定义分类。"""
+
+    __tablename__ = "icon_categories"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    builtin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+
 class IconRegistry(Base, TimestampMixin):
     __tablename__ = "icon_registry"
 
@@ -266,6 +293,6 @@ class PowerConnection(Base, TimestampMixin):
 
 __all__ = [
     "Site", "Room", "Rack", "RackUnit", "RackInstallation", "PowerUnit", "PowerConnection",
-    "IconRegistry", "DeviceModel", "Device", "DeviceInterface", "DeviceCredential",
+    "IconCategory", "IconRegistry", "DeviceModel", "Device", "DeviceInterface", "DeviceCredential",
     "DeviceSession",
 ]

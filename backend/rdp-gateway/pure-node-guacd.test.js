@@ -451,3 +451,128 @@ test('VNC 连接被拒绝时给出明确的中文提示', async (t) => {
   assert.match(received, /目标拒绝连接/)
   assert.match(received, /防火墙已放行/)
 })
+
+test('远端复制文件：网关通过剪贴板流广播文件 JSON 给浏览器', async (t) => {
+  const { EventEmitter } = require('node:events')
+  const clients = []
+  const createClient = () => {
+    const client = new EventEmitter()
+    client.connected = false
+    client.closed = false
+    client.cliprdr = new EventEmitter()
+    client.connect = () => setImmediate(() => {
+      if (client.closed) return
+      client.connected = true
+      client.emit('connect')
+      client.emit('bitmap', {
+        destLeft: 0, destTop: 0, width: 2, height: 2, data: Buffer.alloc(16, 255),
+      })
+    })
+    client.close = () => { client.closed = true; client.connected = false }
+    client.sendPointerEvent = () => {}
+    client.sendKeyEventScancode = () => {}
+    client.sendKeyEventUnicode = () => {}
+    clients.push(client)
+    return client
+  }
+  const server = createGuacdAdapter({ log: () => {}, createClient })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const socket = net.connect(server.address().port, '127.0.0.1')
+  await once(socket, 'connect')
+  t.after(() => {
+    socket.destroy()
+    for (const client of clients) { try { client.close() } catch { /* ignore */ } }
+    return new Promise((resolve) => server.close(resolve))
+  })
+  let received = ''
+  socket.on('data', (chunk) => { received += chunk.toString('utf8') })
+  socket.write(toInstruction(['select', 'rdp']))
+  socket.write(toInstruction([
+    'connect', 'VERSION_1_0_0', '10.0.0.4', '3389', 'administrator', 'secret',
+    '', '', '', '', '', '1280', '800', '96', 'device-clip-files',
+  ]))
+  const deadline = Date.now() + 3000
+  while (!received.includes('5.ready,') && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+
+  const payload = {
+    files: [{
+      name: 'report.txt',
+      size: 5,
+      lastModified: 1700000000000,
+      data: Buffer.from('hello').toString('base64'),
+    }],
+  }
+  const expectedJsonBase64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64')
+  clients[0].cliprdr.emit('clipboard-files', [{
+    name: 'report.txt', size: 5, lastModified: 1700000000000, data: Buffer.from('hello'),
+  }])
+  const blobDeadline = Date.now() + 3000
+  while (!received.includes(expectedJsonBase64) && Date.now() < blobDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.match(received, /9\.clipboard,[0-9]+\.[0-9]+,36\.application\/x-netops-clipboard-files/)
+  assert.ok(received.includes(expectedJsonBase64))
+  assert.match(received, /3\.end,\d+\.1000000;/)
+})
+
+test('VNC 剪贴板文本双向同步：远端复制广播、浏览器粘贴调用 ClientCutText', async (t) => {
+  const { EventEmitter } = require('node:events')
+  const vncClients = []
+  const createVncClient = () => {
+    const client = new EventEmitter()
+    client.cutTexts = []
+    client.sendCutText = (text) => client.cutTexts.push(text)
+    client.sendPointer = () => {}
+    client.sendKey = () => {}
+    client.disconnect = () => { client.closed = true }
+    client.connect = () => setImmediate(() => {
+      client.emit('connect', { width: 4, height: 4, name: 'vnc-test' })
+      client.emit('framebuffer', { x: 0, y: 0, w: 2, h: 2, data: Buffer.alloc(16, 255) })
+    })
+    vncClients.push(client)
+    return client
+  }
+  const server = createGuacdAdapter({ log: () => {}, createVncClient })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const socket = net.connect(server.address().port, '127.0.0.1')
+  await once(socket, 'connect')
+  t.after(() => {
+    socket.destroy()
+    return new Promise((resolve) => server.close(resolve))
+  })
+  let received = ''
+  socket.on('data', (chunk) => { received += chunk.toString('utf8') })
+  socket.write(toInstruction(['select', 'vnc']))
+  socket.write(toInstruction([
+    'connect', 'VERSION_1_0_0', '10.0.0.2', '5900', '', 'secret',
+    '', '', '', '', '', '1280', '800', '96', 'device-vnc-clip', 'vnc',
+  ]))
+  const deadline = Date.now() + 3000
+  while (!received.includes('3.png,') && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(vncClients.length, 1)
+
+  // 远端复制文本 → 网关广播 clipboard 流
+  vncClients[0].emit('cuttext', { text: 'vnc远端复制' })
+  const expectedBase64 = Buffer.from('vnc远端复制', 'utf8').toString('base64')
+  const clipDeadline = Date.now() + 2000
+  while (!received.includes(expectedBase64) && Date.now() < clipDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.ok(received.includes('9.clipboard,'))
+  assert.ok(received.includes(expectedBase64))
+
+  // 浏览器粘贴文本 → 网关调用 VNC ClientCutText
+  const pasteText = '粘贴到VNC'
+  socket.write(toInstruction(['clipboard', '9', 'text/plain;charset=utf-8']))
+  socket.write(toInstruction(['blob', '9', Buffer.from(pasteText, 'utf8').toString('base64')]))
+  socket.write(toInstruction(['end', '9']))
+  const pasteDeadline = Date.now() + 2000
+  while (vncClients[0].cutTexts.length === 0 && Date.now() < pasteDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.equal(vncClients[0].cutTexts[0], pasteText)
+})

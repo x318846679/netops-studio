@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button, message, Space } from 'antd'
 import {
-  FullscreenOutlined, FullscreenExitOutlined, ExpandOutlined, CompressOutlined, MinusOutlined,
+  FullscreenOutlined, FullscreenExitOutlined, ExpandOutlined, CompressOutlined, MinusOutlined, FolderOpenOutlined,
 } from '@ant-design/icons'
 import type { RdpSessionResult } from '@/types/assets'
 
@@ -76,6 +76,62 @@ async function fileToBase64(file: File): Promise<string> {
   return btoa(binary)
 }
 
+function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64)
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length))
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index)
+  }
+  return bytes
+}
+
+/** 用隐藏 textarea + execCommand 写入系统剪贴板（HTTP 非安全上下文下也通常可用） */
+function copyTextWithExecCommand(text: string): boolean {
+  try {
+    const textarea = document.createElement('textarea')
+    textarea.value = text
+    textarea.setAttribute('readonly', '')
+    textarea.style.position = 'fixed'
+    textarea.style.top = '-1000px'
+    textarea.style.opacity = '0'
+    document.body.appendChild(textarea)
+    textarea.focus()
+    textarea.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(textarea)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+/** 复制文本到本机剪贴板：优先异步 API，降级 execCommand */
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // 非安全上下文或用户拒绝：走 execCommand 降级
+  }
+  return copyTextWithExecCommand(text)
+}
+
+/** 触发浏览器下载一个由远程剪贴板传回的文件 */
+function downloadRemoteFile(name: string, base64: string): void {
+  const bytes = base64ToBytes(base64)
+  const blob = new Blob([bytes], { type: 'application/octet-stream' })
+  const url = URL.createObjectURL(blob)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = name || 'download.bin'
+  document.body.appendChild(anchor)
+  anchor.click()
+  document.body.removeChild(anchor)
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000)
+}
+
 /** 后端默认给 127.0.0.1，浏览器从其他机器访问时改为当前页面主机 */
 function resolveGatewayWsUrl(configured: string): string {
   try {
@@ -120,8 +176,41 @@ export default function RdpCanvas({
   const clientRef = useRef<GuacamoleClient | null>(null)
   const tunnelRef = useRef<GuacamoleTunnel | null>(null)
   const disconnectingRef = useRef(false)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const [status, setStatus] = useState('正在加载远程桌面组件...')
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const [draggingFiles, setDraggingFiles] = useState(false)
+  // 远程剪贴板文本在非安全上下文（HTTP）下无法自动写入系统剪贴板，暂存后由用户点击复制
+  const [pendingClipboard, setPendingClipboard] = useState<string | null>(null)
+
+  /** 把本地文件写入远程剪贴板（RDP 支持；VNC 协议不支持文件） */
+  const sendFilesToClipboard = async (files: File[]) => {
+    const client = clientRef.current
+    if (!client) {
+      message.warning('请先连接远程桌面，再发送文件')
+      return
+    }
+    if (!files.length) return
+    try {
+      const module = await import('guacamole-common-js') as unknown as GuacamoleModule
+      const Guacamole = module.default
+      const payload = {
+        files: await Promise.all(files.map(async (file) => ({
+          name: file.name,
+          size: file.size,
+          lastModified: file.lastModified,
+          data: await fileToBase64(file),
+        }))),
+      }
+      const stream = client.createClipboardStream(CLIPBOARD_FILES_MIMETYPE)
+      const writer = new Guacamole.ArrayBufferWriter(stream)
+      writer.sendData(new TextEncoder().encode(JSON.stringify(payload)))
+      writer.sendEnd()
+      message.success(`已发送 ${files.length} 个文件到远程剪贴板，请在远程桌面按 Ctrl+V 粘贴`)
+    } catch (error) {
+      message.error(`发送文件失败：${error instanceof Error ? error.message : '未知错误'}`)
+    }
+  }
 
   const disconnectNow = async () => {
     if (disconnectingRef.current) return
@@ -181,6 +270,7 @@ export default function RdpCanvas({
     if (!host) return
     let disposed = false
     disconnectingRef.current = false
+    setPendingClipboard(null)
     let client: GuacamoleClient | null = null
     let tunnel: GuacamoleTunnel | null = null
     let keyboard: InstanceType<GuacamoleModule['default']['Keyboard']> | null = null
@@ -189,10 +279,11 @@ export default function RdpCanvas({
     let connectTimer: number | null = null
     let connected = false
     let reportedError = false
-    let pasteShortcutDown = false
+    // 跟踪修饰键与粘贴快捷键：不能依赖后注册的原生事件监听器（Guacamole 会先消费 keydown）
+    let ctrlDown = false
+    let metaDown = false
+    let pastedViaShortcut = false
     let onPaste: ((event: ClipboardEvent) => void) | null = null
-    let onNativeKeyDown: ((event: KeyboardEvent) => void) | null = null
-    let onNativeKeyUp: ((event: KeyboardEvent) => void) | null = null
 
     const reportError = (raw: string) => {
       if (disposed || reportedError || disconnectingRef.current) return
@@ -255,6 +346,31 @@ export default function RdpCanvas({
         // 远程桌面复制文本 → 写入浏览器系统剪贴板
         client.onclipboard = (stream, mimetype) => {
           if (disposed || !client) return
+          if (mimetype === CLIPBOARD_FILES_MIMETYPE) {
+            const reader = new Guacamole.StringReader(stream)
+            let payload = ''
+            reader.ontext = (chunk) => { payload += chunk }
+            reader.onend = () => {
+              client?.sendAck(stream.index, 'OK', 0)
+              try {
+                const parsed = JSON.parse(payload) as {
+                  files?: Array<{ name?: string; data?: string }>
+                }
+                const files = parsed.files ?? []
+                if (!files.length) {
+                  message.warning('远程剪贴板没有可下载的文件')
+                  return
+                }
+                for (const item of files) {
+                  downloadRemoteFile(item.name || 'download.bin', item.data || '')
+                }
+                message.success(`已从远程桌面复制 ${files.length} 个文件，开始下载`)
+              } catch {
+                message.error('远程文件剪贴板数据解析失败')
+              }
+            }
+            return
+          }
           if (!mimetype.startsWith('text/')) {
             client.sendAck(stream.index, 'Clipboard unsupported', 0x0100)
             return
@@ -263,13 +379,17 @@ export default function RdpCanvas({
           let text = ''
           reader.ontext = (chunk) => { text += chunk }
           reader.onend = () => {
-            void navigator.clipboard?.writeText(text).then(() => {
+            void (async () => {
+              const ok = await copyTextToClipboard(text)
               client?.sendAck(stream.index, 'OK', 0)
-              message.success('已从远程桌面复制文本')
-            }).catch(() => {
-              client?.sendAck(stream.index, 'Clipboard unsupported', 0x0100)
-              message.warning('浏览器拒绝写入剪贴板，请手动复制')
-            })
+              if (ok) {
+                message.success('已从远程桌面复制文本')
+                setPendingClipboard(null)
+              } else {
+                setPendingClipboard(text)
+                message.info('远程桌面已复制文本，请点击画面右上角「复制到本机」')
+              }
+            })()
           }
         }
 
@@ -283,59 +403,74 @@ export default function RdpCanvas({
         host.tabIndex = 0
         keyboard = new Guacamole.Keyboard(host)
         keyboard.onkeydown = (keysym) => {
-          // Ctrl/Cmd+V 交给浏览器 paste 事件处理，避免把 'v' 当按键发到远端
-          if (pasteShortcutDown && (keysym === 0x76 || keysym === 0x56)) return false
+          if (keysym === 0xffe3 || keysym === 0xffe4) ctrlDown = true
+          if (keysym === 0xffe7 || keysym === 0xffe8) metaDown = true
+          const isPasteKey = keysym === 0x76 || keysym === 0x56
+          if (isPasteKey && (ctrlDown || metaDown)) {
+            // Ctrl/Cmd+V 交给浏览器原生 paste 事件处理：
+            // 必须返回 true 让 Guacamole 不调用 preventDefault，否则浏览器不会触发 paste 事件
+            pastedViaShortcut = true
+            return true
+          }
           client?.sendKeyEvent(1, keysym)
           return false
         }
-        keyboard.onkeyup = (keysym) => { client?.sendKeyEvent(0, keysym) }
-
-        onNativeKeyDown = (event) => {
-          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v') {
-            pasteShortcutDown = true
+        keyboard.onkeyup = (keysym) => {
+          if (keysym === 0xffe3 || keysym === 0xffe4) ctrlDown = false
+          if (keysym === 0xffe7 || keysym === 0xffe8) metaDown = false
+          const isPasteKey = keysym === 0x76 || keysym === 0x56
+          if (isPasteKey && pastedViaShortcut) {
+            // 粘贴按键的 keyup 未发送 keydown，跳过避免远端状态错乱
+            pastedViaShortcut = false
+            return
           }
+          client?.sendKeyEvent(0, keysym)
         }
-        onNativeKeyUp = (event) => {
-          if (event.key.toLowerCase() === 'v') pasteShortcutDown = false
-        }
-        host.addEventListener('keydown', onNativeKeyDown, true)
-        host.addEventListener('keyup', onNativeKeyUp, true)
 
         onPaste = (event) => {
           if (!connected || !client || disposed) return
-          const files = Array.from(event.clipboardData?.files || [])
-          const text = event.clipboardData?.getData('text/plain') || ''
-          if (!files.length && !text) return
+          const target = event.target as Node | null
+          // 仅处理画布内的粘贴（或焦点在页面空白处），避免抢占其他输入框
+          if (target && target !== host && !host.contains(target)
+            && target !== document.body && target !== document.documentElement) return
+          const clipboardData = event.clipboardData
+          const files: File[] = Array.from(clipboardData?.files || [])
+          if (!files.length && clipboardData?.items) {
+            for (const item of Array.from(clipboardData.items)) {
+              if (item.kind !== 'file') continue
+              const file = item.getAsFile()
+              if (file) files.push(file)
+            }
+          }
+          const text = clipboardData?.getData('text/plain') || ''
+          const types = Array.from(clipboardData?.types || [])
+          if (!files.length && !text) {
+            // Windows 上的 Chrome/Edge 对资源管理器复制的文件只暴露 "Files" 类型但不提供 File 对象
+            if (types.includes('Files')) {
+              event.preventDefault()
+              event.stopPropagation()
+              message.warning('当前浏览器不允许网页读取资源管理器复制的文件，请使用顶部「发送文件」按钮，或把文件直接拖入远程桌面画面')
+            }
+            return
+          }
           event.preventDefault()
           event.stopPropagation()
+          if (files.length > 0) {
+            void sendFilesToClipboard(files)
+            return
+          }
           void (async () => {
             try {
-              if (files.length > 0) {
-                const payload = {
-                  files: await Promise.all(files.map(async (file) => ({
-                    name: file.name,
-                    size: file.size,
-                    lastModified: file.lastModified,
-                    data: await fileToBase64(file),
-                  }))),
-                }
-                const stream = client!.createClipboardStream(CLIPBOARD_FILES_MIMETYPE)
-                const writer = new Guacamole.ArrayBufferWriter(stream)
-                writer.sendData(new TextEncoder().encode(JSON.stringify(payload)))
-                writer.sendEnd()
-                message.success(`已发送 ${files.length} 个文件到远程剪贴板`)
-              } else {
-                const stream = client!.createClipboardStream('text/plain;charset=utf-8')
-                const writer = new Guacamole.StringWriter(stream)
-                writer.sendText(text)
-                writer.sendEnd()
-              }
+              const stream = client!.createClipboardStream('text/plain;charset=utf-8')
+              const writer = new Guacamole.StringWriter(stream)
+              writer.sendText(text)
+              writer.sendEnd()
             } catch (error) {
               message.error(`粘贴失败：${error instanceof Error ? error.message : '未知错误'}`)
             }
           })()
         }
-        host.addEventListener('paste', onPaste)
+        document.addEventListener('paste', onPaste, true)
 
         observer = new ResizeObserver((entries) => {
           const rect = entries[0]?.contentRect
@@ -372,9 +507,7 @@ export default function RdpCanvas({
         mouse.onmouseup = null
         mouse.onmousemove = null
       }
-      if (onPaste) host.removeEventListener('paste', onPaste)
-      if (onNativeKeyDown) host.removeEventListener('keydown', onNativeKeyDown, true)
-      if (onNativeKeyUp) host.removeEventListener('keyup', onNativeKeyUp, true)
+      if (onPaste) document.removeEventListener('paste', onPaste, true)
       if (client) {
         client.getDisplay().onresize = null
         client.onstatechange = null
@@ -400,14 +533,34 @@ export default function RdpCanvas({
         height: isFullscreen ? '100vh' : maximized ? '100%' : undefined,
         width: isFullscreen ? '100vw' : undefined,
         flex: maximized && !isFullscreen ? 1 : undefined,
+        position: 'relative',
       }}
     >
       <div style={{
         display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12,
         padding: '8px 12px', color: '#bbb', fontSize: 12, borderBottom: '1px solid #222', flex: '0 0 auto',
       }}>
-        <span>目标 {session.target} · {status} · 点击画面后可键盘操作，支持粘贴文本与文件</span>
+        <span>目标 {session.target} · {status} · 点击画面后可键盘操作；文本可直接粘贴，文件请用「发送文件」或拖入画面</span>
         <Space size={4}>
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            style={{ display: 'none' }}
+            onChange={(event) => {
+              const files = Array.from(event.target.files || [])
+              event.target.value = ''
+              if (files.length) void sendFilesToClipboard(files)
+            }}
+          />
+          <Button
+            size="small"
+            icon={<FolderOpenOutlined />}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            发送文件
+          </Button>
           {!isFullscreen && (
             <Button
               size="small"
@@ -453,6 +606,21 @@ export default function RdpCanvas({
         ref={hostRef}
         onContextMenu={(e) => e.preventDefault()}
         onMouseDown={() => hostRef.current?.focus()}
+        onDragOver={(e) => {
+          if (!Array.from(e.dataTransfer.types || []).includes('Files')) return
+          e.preventDefault()
+          e.dataTransfer.dropEffect = 'copy'
+          if (!draggingFiles) setDraggingFiles(true)
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDraggingFiles(false)
+        }}
+        onDrop={(e) => {
+          e.preventDefault()
+          setDraggingFiles(false)
+          const files = Array.from(e.dataTransfer.files || [])
+          if (files.length) void sendFilesToClipboard(files)
+        }}
         style={{
           width: '100%', height: fillMode ? undefined : 660, flex: fillMode ? '1 1 0' : undefined,
           minHeight: fillMode ? 0 : undefined, overflow: 'auto', outline: 'none',
@@ -460,6 +628,62 @@ export default function RdpCanvas({
           display: 'flex', alignItems: 'center', justifyContent: 'center',
         }}
       />
+      {draggingFiles && (
+        <div
+          style={{
+            position: 'absolute', inset: 42, zIndex: 25, pointerEvents: 'none',
+            border: '2px dashed #4096ff', borderRadius: 10, background: 'rgba(22,119,255,.12)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+            color: '#fff', fontSize: 14, fontWeight: 500, textShadow: '0 1px 3px rgba(0,0,0,.6)',
+          }}
+        >
+          松开鼠标，将文件发送到远程桌面剪贴板（RDP 会话内按 Ctrl+V 粘贴）
+        </div>
+      )}
+      {pendingClipboard !== null && (
+        <div
+          style={{
+            position: 'absolute', top: 48, right: 12, zIndex: 20, maxWidth: 380,
+            background: 'rgba(24,24,24,.94)', color: '#fff', border: '1px solid #444',
+            borderRadius: 8, padding: '8px 10px', fontSize: 12,
+            boxShadow: '0 4px 16px rgba(0,0,0,.4)',
+            display: 'flex', alignItems: 'center', gap: 8,
+          }}
+        >
+          <span
+            title={pendingClipboard}
+            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 190 }}
+          >
+            远程文本：{pendingClipboard.slice(0, 40)}
+          </span>
+          <Button
+            size="small"
+            type="primary"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              if (copyTextWithExecCommand(pendingClipboard)) {
+                setPendingClipboard(null)
+                message.success('已复制到本机剪贴板')
+              } else {
+                message.warning('复制失败，请手动选中文本复制')
+              }
+              hostRef.current?.focus()
+            }}
+          >
+            复制到本机
+          </Button>
+          <Button
+            size="small"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setPendingClipboard(null)
+              hostRef.current?.focus()
+            }}
+          >
+            关闭
+          </Button>
+        </div>
+      )}
     </div>
   )
 }

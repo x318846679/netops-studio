@@ -531,3 +531,139 @@ def test_chat_accepts_json_without_operations(client, admin_token: str) -> None:
         assert body["draft_id"] is None
     finally:
         client.delete(f"/api/v1/topology/{tid}", headers=_auth(admin_token))
+
+
+# ---------------- 输出被长度截断 ----------------
+
+def test_call_model_with_retry_escalates_on_truncated_content(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """正文非空但 finish_reason=length（如重绘 JSON 被截断）时也要升额重试。"""
+    import httpx
+
+    seen_tokens: list[int] = []
+    replies = [
+        {"choices": [{"finish_reason": "length", "message": {"content": '{"analysis":"半截'}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"content": '{"analysis":"完整","nodes":[]}'}}]},
+    ]
+
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self.payload
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, *args, **kwargs):
+            seen_tokens.append(kwargs["json"]["max_tokens"])
+            return FakeResponse(replies[len(seen_tokens) - 1])
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    answer, _ = ai_service.call_model_with_retry(
+        {"base_url": "https://llm.example.com/v1", "model": "m",
+         "temperature": 0.2, "max_tokens": 4096, "timeout_seconds": 10},
+        "sk-test",
+        [{"role": "user", "content": "hi"}],
+    )
+    assert answer == '{"analysis":"完整","nodes":[]}'
+    assert seen_tokens == [4096, 8192]
+
+
+def test_chat_truncated_json_shows_partial_analysis_not_raw_json(
+    client, admin_token: str,
+) -> None:
+    """模型输出被截断时，不把半截 JSON 当正文展示，尽量摘出 analysis 并提示重试。"""
+    topo = _create_topology(client, admin_token, "截断输出处理")
+    tid = topo["id"]
+    try:
+        _add_node(client, admin_token, tid, "核心交换机-01", layer=3)
+        truncated = (
+            '{"analysis":"建议采用单臂路由并补齐 VLAN 网关配置。","mode":"redraw",'
+            '"nodes":[{"key":"n1","name":"互联网","device_type":"network_cloud","layer":0,"config_note":"'
+        )
+        mp = pytest.MonkeyPatch()
+        _mock_ai(mp, truncated)
+        try:
+            resp = client.post(
+                f"/api/v1/topology/{tid}/ai/chat",
+                headers=_auth(admin_token),
+                json={"message": "重新画一张单臂路由拓扑"},
+            )
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+        finally:
+            mp.undo()
+        assert body["source"] == "ai"
+        assert body["draft_id"] is None
+        assert "建议采用单臂路由" in body["analysis"]
+        assert "截断" in body["analysis"]
+        assert '"nodes"' not in body["analysis"]
+        assert "截断" in (body["fallback_reason"] or "")
+    finally:
+        client.delete(f"/api/v1/topology/{tid}", headers=_auth(admin_token))
+
+
+def test_ai_sessions_list_with_existing_session(client, admin_token: str) -> None:
+    """已有 AI 会话时，会话列表接口应正常返回（曾因 ORM 校验缺 from_attributes 报 500）。"""
+    topo = _create_topology(client, admin_token, "会话列表回归")
+    tid = topo["id"]
+    try:
+        mp = pytest.MonkeyPatch()
+        _mock_ai(mp, '{"analysis":"首轮分析","operations":[]}')
+        try:
+            first = client.post(
+                f"/api/v1/topology/{tid}/ai/chat",
+                headers=_auth(admin_token),
+                json={"message": "请分析当前拓扑"},
+            )
+            assert first.status_code == 200, first.text
+            session_id = first.json()["session_id"]
+        finally:
+            mp.undo()
+
+        sessions = client.get(f"/api/v1/topology/{tid}/ai/sessions", headers=_auth(admin_token))
+        assert sessions.status_code == 200, sessions.text
+        rows = sessions.json()
+        assert len(rows) == 1
+        assert rows[0]["id"] == session_id
+        assert rows[0]["title"]
+
+        messages = client.get(
+            f"/api/v1/topology/{tid}/ai/sessions/{session_id}/messages",
+            headers=_auth(admin_token),
+        )
+        assert messages.status_code == 200, messages.text
+        assert len(messages.json()) >= 2
+    finally:
+        client.delete(f"/api/v1/topology/{tid}", headers=_auth(admin_token))
+
+
+def test_legacy_assistant_json_message_normalized_for_display() -> None:
+    """旧数据中 assistant 消息若为整段 JSON，输出时应提取 analysis 而非展示 JSON 原文。"""
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from app.services.topology_chat import message_to_out
+
+    row = SimpleNamespace(
+        id=1, session_id=2, role="assistant",
+        content='{"analysis":"这是历史分析结论","mode":"redraw","nodes":[]}',
+        payload='{"analysis": "{\\"analysis\\":\\"这是历史分析结论\\"}"}',
+        base_revision=1, created_at=datetime.now(),
+    )
+    out = message_to_out(row)  # type: ignore[arg-type]
+    assert out["content"] == "这是历史分析结论"
+    assert out["payload"]["analysis"] == "这是历史分析结论"

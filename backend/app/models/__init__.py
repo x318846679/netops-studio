@@ -6,6 +6,7 @@ from app.models.assets import (
     DeviceInterface,
     DeviceModel,
     DeviceSession,
+    IconCategory,
     IconRegistry,
     PowerConnection,
     PowerUnit,
@@ -66,7 +67,7 @@ from app.models.printers import (
 __all__ = [
     "Base", "User", "Role", "Permission", "user_roles", "role_permissions",
     "Site", "Room", "Rack", "RackUnit", "RackInstallation", "PowerUnit",
-    "PowerConnection", "IconRegistry", "DeviceModel", "Device",
+    "PowerConnection", "IconCategory", "IconRegistry", "DeviceModel", "Device",
     "DeviceInterface", "DeviceCredential", "DeviceSession",
     "Vrf", "Vlan", "IpPrefix", "IpAddress", "Link", "LinkEndpoint", "LinkFault",
     "Topology", "TopologyNode", "TopologyEdge", "TopologyVersion",

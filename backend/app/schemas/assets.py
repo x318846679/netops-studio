@@ -24,6 +24,24 @@ class IconOut(BaseModel):
     source: str
 
 
+class IconCategoryOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    code: str
+    name: str
+    builtin: bool
+    sort_order: int
+    icon_count: int = 0
+
+
+class IconCategoryCreate(BaseModel):
+    """新增自定义图标分类；code 留空时按名称自动生成稳定标识。"""
+
+    name: str = Field(min_length=1, max_length=64)
+    code: str | None = Field(default=None, max_length=64)
+
+
 class IconImportResult(BaseModel):
     created: int
     updated: int

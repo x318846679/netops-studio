@@ -262,7 +262,7 @@ export default function Devices() {
         type="info"
         showIcon
         style={{ marginBottom: 16 }}
-        message="图标来源于华为/H3C 图标库，内置交换机、路由器、防火墙、服务器、无线、安全、接入、云与终端（PC/话机等）等 122 个图标。"
+        message="图标来源于华为/H3C PPT 图标库全量提取，按图标文字标签精确命名与分类，收录交换机、路由器、防火墙、服务器、无线、安全、接入、云/公网与终端（PC/话机等）等 800+ 个图标。"
         action={<Button size="small" icon={<ImportOutlined />} onClick={doImportIcons}>导入图标注册表</Button>}
       />
       <Card>

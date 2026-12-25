@@ -81,6 +81,12 @@ _TYPE_PREFIX = {
     "wireless_ap": "无线AP", "access_device": "接入设备", "printer": "打印机",
     "terminal": "终端",
 }
+# 设备类型 → 图标库分类（图标管理中转移分类后 device_type 可能为空，按分类兜底匹配）
+_DEVICE_TYPE_ICON_CATEGORY = {
+    "router": "router", "switch": "switch", "firewall": "firewall",
+    "server": "server", "terminal": "terminal", "wireless_ap": "wireless",
+    "security": "security", "access_device": "access", "network_cloud": "infrastructure",
+}
 _TYPE_ALIASES = {
     "network_cloud": "network_cloud", "internet": "network_cloud", "cloud": "network_cloud",
     "互联网": "network_cloud", "互联网出口": "network_cloud", "外网": "network_cloud",
@@ -732,10 +738,17 @@ def _icon_lookup(db: Session) -> dict[str, int]:
         select(IconRegistry).where(IconRegistry.enabled.is_(True)).order_by(IconRegistry.id)
     ).all()
     result: dict[str, int] = {}
+    # 第一轮：device_type 精确匹配优先
     for icon in rows:
         device_type = (icon.device_type or "").strip()
         if device_type and device_type not in result:
             result[device_type] = icon.id
+    # 第二轮：图标管理中把图标转移到对应分类后，device_type 可能为空，按分类兜底补齐
+    for icon in rows:
+        category = (icon.category or "").strip()
+        for device_type, expect_category in _DEVICE_TYPE_ICON_CATEGORY.items():
+            if category == expect_category and device_type not in result:
+                result[device_type] = icon.id
     return result
 
 

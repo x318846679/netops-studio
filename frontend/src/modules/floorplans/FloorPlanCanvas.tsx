@@ -65,6 +65,12 @@ function FloorPlanIconPicker({
 }) {
   const [category, setCategory] = useState('all')
   const [keyword, setKeyword] = useState('')
+  const [categoryLabels, setCategoryLabels] = useState<Record<string, string>>(ICON_CATEGORY_LABELS)
+  useEffect(() => {
+    assetsApi.iconCategories()
+      .then((rows) => setCategoryLabels(Object.fromEntries(rows.map((row) => [row.code, row.name]))))
+      .catch(() => undefined)
+  }, [])
   const categories = Array.from(new Set(icons.map((icon) => icon.category))).sort()
   const normalizedKeyword = keyword.trim().toLowerCase()
   const filtered = icons.filter((icon) => {
@@ -87,7 +93,7 @@ function FloorPlanIconPicker({
           style={{ width: 108, flexShrink: 0 }}
           options={[
             { value: 'all', label: '全部图标' },
-            ...categories.map((key) => ({ value: key, label: ICON_CATEGORY_LABELS[key] ?? key })),
+            ...categories.map((key) => ({ value: key, label: categoryLabels[key] ?? key })),
           ]}
         />
         <Input
@@ -105,7 +111,7 @@ function FloorPlanIconPicker({
           {filtered.map((icon) => {
             const active = (value ?? DEFAULT_ICON) === icon.file_path
             return (
-              <Tooltip key={icon.id} title={`${icon.name_zh ?? icon.original_name} · ${ICON_CATEGORY_LABELS[icon.category] ?? icon.category}`}>
+              <Tooltip key={icon.id} title={`${icon.name_zh ?? icon.original_name} · ${categoryLabels[icon.category] ?? icon.category}`}>
                 <button
                   type="button"
                   onClick={() => onChange(icon.file_path)}

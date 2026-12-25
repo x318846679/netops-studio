@@ -1,13 +1,21 @@
 import { api } from './client'
 import type {
   DeleteCheck, Device, DeviceFormValues, DeviceList, DeviceInterface,
-  DeviceModel, Icon, IconDeleteResult, ImportPreview, ImportResult, ImportTemplate, RdpCredentialInfo,
+  DeviceModel, Icon, IconCategory, IconDeleteResult, ImportPreview, ImportResult, ImportTemplate, RdpCredentialInfo,
   RdpSessionPayload, RdpSessionResult, Site, SiteDeleteCheck, SiteDetail,
 } from '@/types/assets'
 
 export const assetsApi = {
   icons: (category?: string) =>
     api.get<Icon[]>('/assets/icons', { params: category ? { category } : undefined }).then((r) => r.data),
+
+  iconCategories: () => api.get<IconCategory[]>('/assets/icons/categories').then((r) => r.data),
+
+  createIconCategory: (data: { name: string; code?: string }) =>
+    api.post<IconCategory>('/assets/icons/categories', data).then((r) => r.data),
+
+  deleteIconCategory: (code: string) =>
+    api.delete(`/assets/icons/categories/${encodeURIComponent(code)}`),
 
   importIcons: () => api.post<{ created: number; updated: number; total: number }>('/assets/icons/import').then((r) => r.data),
 

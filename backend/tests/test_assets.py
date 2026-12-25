@@ -29,7 +29,7 @@ def test_list_icons_with_categories(client: TestClient):
     assert len(icons) >= 100
     categories = {i["category"] for i in icons}
     assert {"switch", "router", "firewall", "server", "wireless", "terminal"} <= categories
-    assert all(i["file_path"].endswith((".svg", ".png")) for i in icons)
+    assert all(i["file_path"].endswith((".svg", ".png", ".jpg", ".jpeg")) for i in icons)
     terminals = [i for i in icons if i["category"] == "terminal"]
     assert terminals, "注册表应包含终端图标"
     assert all(t["device_type"] == "terminal" for t in terminals)
@@ -679,3 +679,57 @@ def test_move_icon_category_batch_and_single(client: TestClient):
                 f"/api/v1/assets/icons/{icon_id}", headers=headers,
                 json={"category": category, "name_zh": name_zh},
             )
+
+
+def test_icon_category_create_use_and_delete(client: TestClient):
+    headers = _auth(client)
+    base = "/api/v1/assets/icons"
+
+    # 内置分类完整且带图标计数
+    rows = client.get(f"{base}/categories", headers=headers)
+    assert rows.status_code == 200, rows.text
+    builtin = {row["code"]: row for row in rows.json()}
+    assert {"switch", "router", "firewall", "server", "terminal"} <= builtin.keys()
+    assert all(row["builtin"] for row in builtin.values())
+    assert builtin["switch"]["icon_count"] > 0
+
+    # 仅填名称即可新增，code 自动生成
+    created = client.post(f"{base}/categories", headers=headers, json={"name": "语音视频"})
+    assert created.status_code == 200, created.text
+    row = created.json()
+    code = row["code"]
+    assert row["name"] == "语音视频" and not row["builtin"] and code.startswith("custom_")
+
+    # 重复名称 / 非法标识 / 内置分类删除均拒绝
+    assert client.post(f"{base}/categories", headers=headers, json={"name": "语音视频"}).status_code == 409
+    assert client.post(f"{base}/categories", headers=headers, json={"name": "X", "code": "Bad-Code"}).status_code == 409
+    assert client.delete(f"{base}/categories/switch", headers=headers).status_code == 409
+
+    icons = client.get(base, headers=headers).json()
+    pick = next(i for i in icons if i["category"] == "switch")
+    try:
+        # 单个转移与批量转移均支持新分类
+        moved = client.put(f"{base}/{pick['id']}", headers=headers, json={"category": code})
+        assert moved.status_code == 200, moved.text
+        assert moved.json()["category"] == code
+        batch = client.post(
+            f"{base}/move-category", headers=headers,
+            json={"icon_ids": [pick["id"]], "category": code},
+        )
+        assert batch.status_code == 200, batch.text
+
+        # 仍有图标的分类不可删除；未知分类不可作为转移目标
+        assert client.delete(f"{base}/categories/{code}", headers=headers).status_code == 409
+        assert client.post(
+            f"{base}/move-category", headers=headers,
+            json={"icon_ids": [pick["id"]], "category": "not_exist_cat"},
+        ).status_code == 409
+
+        # 移回后删除空分类，分类列表不再包含它
+        client.put(f"{base}/{pick['id']}", headers=headers, json={"category": "switch"})
+        deleted = client.delete(f"{base}/categories/{code}", headers=headers)
+        assert deleted.status_code == 204, deleted.text
+        assert code not in {r["code"] for r in client.get(f"{base}/categories", headers=headers).json()}
+    finally:
+        client.put(f"{base}/{pick['id']}", headers=headers, json={"category": "switch"})
+        client.delete(f"{base}/categories/{code}", headers=headers)

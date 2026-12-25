@@ -20,6 +20,8 @@ from app.schemas.assets import (
     DeviceOut,
     DeviceUpdate,
     IconBatchDeleteRequest,
+    IconCategoryCreate,
+    IconCategoryOut,
     IconDeleteResult,
     IconImportResult,
     IconMoveRequest,
@@ -67,6 +69,41 @@ def list_icons(
     _user: User = Depends(get_current_user),
 ) -> list[IconOut]:
     return asset_service.list_icons(db, category=category)
+
+
+@router.get("/icons/categories", response_model=list[IconCategoryOut], summary="图标分类列表")
+def list_icon_categories(
+    db: Session = Depends(get_db),
+    _user: User = Depends(get_current_user),
+) -> list[IconCategoryOut]:
+    return asset_service.list_icon_categories(db)
+
+
+@router.post("/icons/categories", response_model=IconCategoryOut, summary="新增自定义图标分类")
+def create_icon_category(
+    payload: IconCategoryCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("device:write")),
+) -> IconCategoryOut:
+    row = asset_service.create_icon_category(db, payload.name, payload.code)
+    log_action(db, "icon.category.create", user_id=user.id, username=user.username,
+               target_type="icon_category", target_id=row.id,
+               after={"code": row.code, "name": row.name})
+    db.commit()
+    return row
+
+
+@router.delete("/icons/categories/{code}", status_code=204, summary="删除自定义图标分类")
+def delete_icon_category(
+    code: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("device:write")),
+) -> Response:
+    asset_service.delete_icon_category(db, code)
+    log_action(db, "icon.category.delete", user_id=user.id, username=user.username,
+               target_type="icon_category", after={"code": code})
+    db.commit()
+    return Response(status_code=204)
 
 
 @router.post("/icons/import", response_model=IconImportResult, summary="从注册表 JSON 导入图标")

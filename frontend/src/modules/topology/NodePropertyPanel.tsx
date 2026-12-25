@@ -8,6 +8,7 @@ import type { TopoEdge, TopoNode } from '@/types/topology'
 import { EDGE_LINK_ROLES } from '@/types/topology'
 import type { DeviceInterface, Icon } from '@/types/assets'
 import type { Printer } from '@/types/printers'
+import { filterIconsForDeviceType, isTerminalIcon } from './topologyIcons'
 
 const VIRTUAL_DEVICE_TYPES = [
   { value: 'router', label: '路由器' },
@@ -48,11 +49,10 @@ export default function NodePropertyPanel({
   const isPoint = !!node && node.node_type === 'point'
   const isPrinter = !!node && node.node_type === 'printer'
   const isVirtual = !!node && !node.is_group && node.node_type === 'device' && !node.device_id
-  const terminalIcons = icons.filter((i) => i.category === 'terminal' || i.file_path.startsWith('terminal/'))
-  // 示意设备图标选项：优先当前类型的图标，避免几百个图标全量铺开
+  const terminalIcons = icons.filter(isTerminalIcon)
+  // 示意设备图标选项：优先当前类型的图标（含转移到对应分类的图标），避免几百个图标全量铺开
   const virtualIconOptions = useMemo(() => {
-    const matched = icons.filter((i) => (i.device_type ?? '') === (node?.device_type ?? ''))
-    const list = matched.length ? matched : icons
+    const list = filterIconsForDeviceType(icons, node?.device_type ?? '', true)
     return list.slice(0, 60).map((icon) => ({ value: icon.id, label: icon.name_zh ?? icon.icon_id }))
   }, [icons, node?.device_type])
 

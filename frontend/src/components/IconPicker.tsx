@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Empty, Input, Segmented, Spin } from 'antd'
 import { assetsApi } from '@/api/assets'
-import type { Icon } from '@/types/assets'
+import type { Icon, IconCategory } from '@/types/assets'
 import { iconUrl } from '@/utils/iconUrl'
 
 interface Props {
@@ -9,24 +9,21 @@ interface Props {
   onChange?: (value: number | null) => void
 }
 
-const CATEGORY_OPTIONS = [
-  { value: 'switch', label: '交换机' },
-  { value: 'router', label: '路由器' },
-  { value: 'firewall', label: '防火墙' },
-  { value: 'server', label: '服务器' },
-  { value: 'terminal', label: '终端' },
-  { value: 'wireless', label: '无线' },
-  { value: 'security', label: '安全' },
-  { value: 'access', label: '接入' },
-  { value: 'infrastructure', label: '云/公网' },
-  { value: 'other', label: '自定义' },
-]
-
 export default function IconPicker({ value, onChange }: Props) {
   const [icons, setIcons] = useState<Icon[]>([])
+  const [categories, setCategories] = useState<IconCategory[]>([])
   const [loading, setLoading] = useState(true)
   const [category, setCategory] = useState('switch')
   const [keyword, setKeyword] = useState('')
+
+  useEffect(() => {
+    assetsApi.iconCategories()
+      .then((rows) => {
+        setCategories(rows)
+        setCategory((prev) => (rows.length && !rows.some((item) => item.code === prev) ? rows[0].code : prev))
+      })
+      .catch(() => undefined)
+  }, [])
 
   useEffect(() => {
     setLoading(true)
@@ -44,7 +41,7 @@ export default function IconPicker({ value, onChange }: Props) {
     <div style={{ border: '1px solid #d9d9d9', borderRadius: 6, padding: 8 }}>
       <Segmented
         size="small"
-        options={CATEGORY_OPTIONS}
+        options={categories.map((item) => ({ value: item.code, label: item.name }))}
         value={category}
         onChange={(v) => setCategory(v as string)}
         style={{ marginBottom: 8, maxWidth: '100%', overflowX: 'auto' }}

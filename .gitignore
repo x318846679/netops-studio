@@ -103,6 +103,9 @@ resources/floorplans/*
 resources/printers/packages/*
 resources/printers/qr/*
 
+# ---------- 图标提取中间文件（EMF/WMF 原始矢量，不入库） ----------
+resources/icons/*/_raw_emf/
+
 # ---------- 临时日志与 PID ----------
 *.log
 *.log.*

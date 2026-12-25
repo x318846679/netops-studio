@@ -12,6 +12,15 @@ export interface Icon {
   source: string
 }
 
+export interface IconCategory {
+  id: number
+  code: string
+  name: string
+  builtin: boolean
+  sort_order: number
+  icon_count: number
+}
+
 export interface IconDeleteResult {
   deleted: number
   detached_devices: number

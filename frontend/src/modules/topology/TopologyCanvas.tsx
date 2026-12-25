@@ -21,6 +21,7 @@ import {
 import { exportTopologyPng } from './topologyExport'
 import TopologyConfigDrawer from './TopologyConfigDrawer'
 import { diffTopologyElements } from './topologySync'
+import { filterIconsForDeviceType } from './topologyIcons'
 
 interface Props {
   topoId: number
@@ -919,9 +920,7 @@ export default function TopologyCanvas({
     } catch (e) { message.error(apiErrorMessage(e)) }
   }
 
-  const freeDeviceIcons = icons.filter((icon) => (
-    !freeType || (icon.device_type ?? '') === freeType
-  ))
+  const freeDeviceIcons = filterIconsForDeviceType(icons, freeType)
 
   const openFreeDeviceModal = () => {
     setFreeName('')
@@ -939,9 +938,9 @@ export default function TopologyCanvas({
       return
     }
     try {
-      // 未手动选图标时，按设备类型自动匹配图标库里的同类图标
+      // 未手动选图标时，按设备类型自动匹配图标库里的同类图标（含转移到对应分类的图标）
       const iconId = freeIconId
-        ?? icons.find((icon) => (icon.device_type ?? '') === freeType)?.id
+        ?? filterIconsForDeviceType(icons, freeType)[0]?.id
         ?? null
       const created = await topologyApi.addNode(topoId, {
         node_type: 'device',

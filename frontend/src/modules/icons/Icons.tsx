@@ -3,32 +3,23 @@ import {
   Alert, Button, Card, Checkbox, Empty, Input, Modal, Popconfirm, Select, Space, Tag, Typography, Upload, message,
 } from 'antd'
 import {
-  DeleteOutlined, ImportOutlined, ReloadOutlined, SwapOutlined, UploadOutlined,
+  DeleteOutlined, ImportOutlined, PlusOutlined, ReloadOutlined, SwapOutlined, UploadOutlined,
 } from '@ant-design/icons'
 import { assetsApi } from '@/api/assets'
 import { apiErrorMessage } from '@/api/client'
-import type { Icon, IconDeleteResult } from '@/types/assets'
+import type { Icon, IconCategory, IconDeleteResult } from '@/types/assets'
 import { iconUrl } from '@/utils/iconUrl'
 
-const CATEGORY_LABELS: Record<string, string> = {
-  switch: '交换机',
-  router: '路由器',
-  firewall: '防火墙',
-  server: '服务器',
-  terminal: '终端',
-  wireless: '无线',
-  security: '安全',
-  access: '接入',
-  infrastructure: '云/公网',
-  other: '自定义',
-}
-
-const CATEGORY_OPTIONS = Object.entries(CATEGORY_LABELS).map(([value, label]) => ({ value, label }))
 const ALL_CATEGORIES = '__all__'
 
 export default function Icons() {
   const [icons, setIcons] = useState<Icon[]>([])
+  const [categories, setCategories] = useState<IconCategory[]>([])
   const [loading, setLoading] = useState(false)
+  const [categoryModalOpen, setCategoryModalOpen] = useState(false)
+  const [newCategoryName, setNewCategoryName] = useState('')
+  const [newCategoryCode, setNewCategoryCode] = useState('')
+  const [creatingCategory, setCreatingCategory] = useState(false)
   const [category, setCategory] = useState<string>(ALL_CATEGORIES)
   const [keyword, setKeyword] = useState('')
   const [selectedIds, setSelectedIds] = useState<number[]>([])
@@ -50,25 +41,31 @@ export default function Icons() {
       .finally(() => setLoading(false))
   }, [])
 
-  useEffect(() => { load() }, [load])
+  const loadCategories = useCallback(() => {
+    assetsApi.iconCategories()
+      .then(setCategories)
+      .catch((e) => message.error(apiErrorMessage(e)))
+  }, [])
 
-  const categoryCounts = useMemo(() => {
-    const counts = new Map<string, number>()
-    icons.forEach((icon) => counts.set(icon.category, (counts.get(icon.category) ?? 0) + 1))
-    return counts
-  }, [icons])
+  useEffect(() => { load(); loadCategories() }, [load, loadCategories])
 
-  const categoryFilterOptions = useMemo(() => {
-    const known = Object.keys(CATEGORY_LABELS)
-    const extra = [...categoryCounts.keys()].filter((key) => !known.includes(key))
-    return [
-      { value: ALL_CATEGORIES, label: `全部分类（${icons.length}）` },
-      ...[...known, ...extra].map((value) => ({
-        value,
-        label: `${CATEGORY_LABELS[value] ?? value}（${categoryCounts.get(value) ?? 0}）`,
-      })),
-    ]
-  }, [categoryCounts, icons.length])
+  const categoryLabel = useCallback(
+    (code: string) => categories.find((item) => item.code === code)?.name ?? code,
+    [categories],
+  )
+
+  const categoryOptions = useMemo(
+    () => categories.map((item) => ({ value: item.code, label: item.name })),
+    [categories],
+  )
+
+  const categoryFilterOptions = useMemo(() => [
+    { value: ALL_CATEGORIES, label: `全部分类（${icons.length}）` },
+    ...categories.map((item) => ({
+      value: item.code,
+      label: `${item.name}（${item.icon_count}）`,
+    })),
+  ], [categories, icons.length])
 
   const filtered = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
@@ -106,6 +103,7 @@ export default function Icons() {
       const res = await assetsApi.importIcons()
       message.success(`图标导入完成：新增 ${res.created}，更新 ${res.updated}，共 ${res.total}`)
       load()
+      loadCategories()
     } catch (e) {
       message.error(apiErrorMessage(e))
     } finally {
@@ -125,7 +123,7 @@ export default function Icons() {
     setMoving(true)
     try {
       const res = await assetsApi.moveIconsCategory(selectedIds, targetCategory)
-      message.success(`已将 ${res.updated} 个图标转移到「${CATEGORY_LABELS[res.category] ?? res.category}」`)
+      message.success(`已将 ${res.updated} 个图标转移到「${categoryLabel(res.category)}」`)
       setSelectedIds([])
       load()
     } catch (e) {
@@ -143,7 +141,7 @@ export default function Icons() {
       setIcons((prev) => prev.map((item) => (
         item.id === icon.id ? { ...item, category: nextCategory } : item
       )))
-      message.success(`「${icon.name_zh ?? icon.original_name}」已转移到「${CATEGORY_LABELS[nextCategory] ?? nextCategory}」`)
+      message.success(`「${icon.name_zh ?? icon.original_name}」已转移到「${categoryLabel(nextCategory)}」`)
       setSelectedIds((prev) => prev.filter((id) => id !== icon.id))
     } catch (e) {
       message.error(apiErrorMessage(e))
@@ -215,6 +213,49 @@ export default function Icons() {
     }
   }
 
+  const openCategoryModal = () => {
+    setNewCategoryName('')
+    setNewCategoryCode('')
+    setCategoryModalOpen(true)
+  }
+
+  const doCreateCategory = async () => {
+    const name = newCategoryName.trim()
+    if (!name) {
+      message.warning('请输入分类名称')
+      return
+    }
+    setCreatingCategory(true)
+    try {
+      const created = await assetsApi.createIconCategory({
+        name,
+        code: newCategoryCode.trim() || undefined,
+      })
+      message.success(`已新增分类「${created.name}」`)
+      setNewCategoryName('')
+      setNewCategoryCode('')
+      loadCategories()
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    } finally {
+      setCreatingCategory(false)
+    }
+  }
+
+  const doDeleteCategory = async (item: IconCategory) => {
+    try {
+      await assetsApi.deleteIconCategory(item.code)
+      message.success(`已删除分类「${item.name}」`)
+      if (category === item.code) setCategory(ALL_CATEGORIES)
+      if (targetCategory === item.code) setTargetCategory(undefined)
+      if (uploadCategory === item.code) setUploadCategory('other')
+      loadCategories()
+      load()
+    } catch (e) {
+      message.error(apiErrorMessage(e))
+    }
+  }
+
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -225,7 +266,7 @@ export default function Icons() {
         showIcon
         style={{ marginBottom: 16 }}
         message="图标分类用于拓扑、平面图与设备表单中的图标筛选"
-        description="可直接在图标卡片底部切换分类，或勾选多个图标后批量转移到目标分类；删除图标会同时解除设备、拓扑节点对该图标的关联（不会删除设备本身），并清理已上传的自定义图标文件。"
+        description="可新增自定义分类，在图标卡片底部切换分类，或勾选多个图标后批量转移；删除图标会同时解除设备、拓扑节点对该图标的关联（不会删除设备本身），并清理已上传的自定义图标文件。"
       />
 
       <Card>
@@ -246,6 +287,7 @@ export default function Icons() {
           <Button icon={<ReloadOutlined />} onClick={load} loading={loading}>刷新</Button>
           <Button icon={<ImportOutlined />} loading={importing} onClick={() => void doImport()}>导入图标注册表</Button>
           <Button icon={<UploadOutlined />} onClick={openUpload}>上传图标</Button>
+          <Button icon={<PlusOutlined />} onClick={openCategoryModal}>新增分类</Button>
           <Checkbox
             checked={allFilteredSelected}
             indeterminate={!allFilteredSelected && someFilteredSelected}
@@ -274,7 +316,7 @@ export default function Icons() {
             placeholder="选择目标分类"
             value={targetCategory}
             onChange={setTargetCategory}
-            options={CATEGORY_OPTIONS}
+            options={categoryOptions}
           />
           <Button
             type="primary"
@@ -380,7 +422,7 @@ export default function Icons() {
                       size="small"
                       style={{ width: '100%' }}
                       value={icon.category}
-                      options={CATEGORY_OPTIONS}
+                      options={categoryOptions}
                       onChange={(value) => void moveOne(icon, value)}
                     />
                   </div>
@@ -428,7 +470,7 @@ export default function Icons() {
               style={{ width: '100%' }}
               value={uploadCategory}
               onChange={setUploadCategory}
-              options={CATEGORY_OPTIONS}
+              options={categoryOptions}
             />
           </div>
           <div>
@@ -439,6 +481,62 @@ export default function Icons() {
               placeholder="例如：核心交换机"
               onChange={(e) => setUploadName(e.target.value)}
             />
+          </div>
+        </Space>
+      </Modal>
+
+      <Modal
+        title="图标分类管理"
+        open={categoryModalOpen}
+        onCancel={() => setCategoryModalOpen(false)}
+        footer={null}
+      >
+        <Space direction="vertical" size={16} style={{ width: '100%' }}>
+          <div>
+            <div style={{ marginBottom: 8, fontWeight: 500 }}>新增自定义分类</div>
+            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+              <Input
+                value={newCategoryName}
+                maxLength={64}
+                placeholder="分类名称，例如：语音视频、监控安防"
+                onChange={(e) => setNewCategoryName(e.target.value)}
+              />
+              <Input
+                value={newCategoryCode}
+                maxLength={64}
+                placeholder="分类标识（选填，仅小写字母/数字/下划线，留空自动生成）"
+                onChange={(e) => setNewCategoryCode(e.target.value)}
+              />
+              <Button
+                type="primary"
+                icon={<PlusOutlined />}
+                loading={creatingCategory}
+                onClick={() => void doCreateCategory()}
+              >
+                新增分类
+              </Button>
+            </Space>
+          </div>
+          <div>
+            <div style={{ marginBottom: 8, fontWeight: 500 }}>已有自定义分类（内置分类不可删除）</div>
+            {categories.filter((item) => !item.builtin).length === 0 ? (
+              <Typography.Text type="secondary">暂无自定义分类</Typography.Text>
+            ) : (
+              <Space wrap>
+                {categories.filter((item) => !item.builtin).map((item) => (
+                  <Popconfirm
+                    key={item.code}
+                    title={`删除分类「${item.name}」？`}
+                    description={item.icon_count ? `该分类下仍有 ${item.icon_count} 个图标，请先转移后再删除` : '将删除该自定义分类定义'}
+                    okText="删除"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() => void doDeleteCategory(item)}
+                  >
+                    <Tag style={{ cursor: 'pointer' }}>{item.name}（{item.icon_count}） ×</Tag>
+                  </Popconfirm>
+                ))}
+              </Space>
+            )}
           </div>
         </Space>
       </Modal>

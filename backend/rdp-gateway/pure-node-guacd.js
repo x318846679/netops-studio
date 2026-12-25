@@ -151,6 +151,23 @@ function toInstruction(parts) {
   }).join(',')};`
 }
 
+/** 把一段二进制载荷作为 Guacamole 剪贴板流广播给会话的所有订阅者 */
+function broadcastClipboardStream(session, mimetype, payloadBuffer) {
+  const payload = payloadBuffer.toString('base64')
+  const index = String(session.nextClipboardStream++)
+  // Guacamole 单条指令有长度上限，按 ArrayBufferWriter 的默认分片大小发送
+  const chunks = []
+  for (let offset = 0; offset < payload.length; offset += 6048) {
+    chunks.push(payload.slice(offset, offset + 6048))
+  }
+  if (chunks.length === 0) chunks.push('')
+  for (const item of session.subscribers) {
+    item.send(['clipboard', index, mimetype])
+    for (const chunk of chunks) item.send(['blob', index, chunk])
+    item.send(['end', index])
+  }
+}
+
 /** X11 keysym -> RDP 扫描码/Unicode 事件 */
 function keysymToRdp(keysym) {
   if (!Number.isFinite(keysym)) return null
@@ -320,39 +337,62 @@ function createSession(sessionId, settings, options) {
     broadcast(parts) {
       for (const item of this.subscribers) item.send(parts)
     },
-    /** 把浏览器粘贴的文本写入 RDP 剪贴板（所有订阅者共享） */
+    /** 把浏览器粘贴的文本写入远端剪贴板（所有订阅者共享） */
     setClipboardText(text) {
-      session.clipboard = { kind: 'text', text: String(text || ''), files: [] }
-      if (session.connected && session.rdpClient && typeof session.rdpClient.setClipboardData === 'function') {
-        session.rdpClient.setClipboardData(session.clipboard.text)
+      const value = String(text || '')
+      session.clipboard = { kind: 'text', text: value, files: [] }
+      session.log(`剪贴板写入文本 ${value.length} 字符`)
+      if (session.connected && session.connectionType === 'vnc' && session.vncClient
+        && typeof session.vncClient.sendCutText === 'function') {
+        session.vncClient.sendCutText(value)
+      } else if (session.connected && session.rdpClient && typeof session.rdpClient.setClipboardData === 'function') {
+        session.rdpClient.setClipboardData(value)
+      } else {
+        session.log('剪贴板文本已缓存，等待远程连接就绪后同步到远端')
       }
       session.touch()
     },
     /** 把浏览器粘贴的文件写入 RDP 剪贴板（RDPECLIP 按需回拉内容） */
     setClipboardFiles(files) {
+      if (session.connectionType === 'vnc') {
+        session.log('VNC 协议不支持文件剪贴板，已忽略本次文件粘贴')
+        return
+      }
       session.clipboard = { kind: 'files', text: '', files: files || [] }
+      session.log(`剪贴板写入文件 ${session.clipboard.files.length} 个`)
       if (session.connected && session.rdpClient && session.rdpClient.cliprdr
         && typeof session.rdpClient.cliprdr.setClipboardFiles === 'function') {
         session.rdpClient.cliprdr.setClipboardFiles(files || [])
+      } else {
+        session.log('剪贴板文件已缓存，等待 RDP 连接就绪后同步到远端')
       }
       session.touch()
     },
     /** 远端剪贴板文本变化：广播给所有浏览器订阅者 */
     broadcastClipboard(text) {
       session.clipboard = { kind: 'text', text: String(text || ''), files: [] }
-      const index = String(session.nextClipboardStream++)
-      const payload = Buffer.from(session.clipboard.text, 'utf8').toString('base64')
-      // Guacamole 单条指令有长度上限，按 ArrayBufferWriter 的默认分片大小发送
-      const chunks = []
-      for (let offset = 0; offset < payload.length; offset += 6048) {
-        chunks.push(payload.slice(offset, offset + 6048))
-      }
-      if (chunks.length === 0) chunks.push('')
-      for (const item of session.subscribers) {
-        item.send(['clipboard', index, 'text/plain;charset=utf-8'])
-        for (const chunk of chunks) item.send(['blob', index, chunk])
-        item.send(['end', index])
-      }
+      session.log(`远端复制文本 ${session.clipboard.text.length} 字符，广播给 ${session.subscribers.size} 个浏览器`)
+      broadcastClipboardStream(
+        session, 'text/plain;charset=utf-8', Buffer.from(session.clipboard.text, 'utf8'),
+      )
+    },
+    /** 远端复制的是文件：把文件列表与内容打包为 JSON 广播，浏览器端解析后下载 */
+    broadcastClipboardFiles(files) {
+      const items = (files || []).map((file) => {
+        const data = Buffer.isBuffer(file.data)
+          ? file.data : Buffer.from(file.data || [])
+        return {
+          name: file.name || 'file',
+          size: data.length,
+          lastModified: file.lastModified || Date.now(),
+          data: data.toString('base64'),
+        }
+      })
+      if (!items.length) return
+      session.log(`远端复制文件 ${items.length} 个（${items.reduce((sum, item) => sum + item.size, 0)} 字节），广播给浏览器`)
+      const json = Buffer.from(JSON.stringify({ files: items }), 'utf8')
+      broadcastClipboardStream(session, CLIPBOARD_FILES_MIMETYPE, json)
+      session.touch()
     },
     fail(message, code = 'UPSTREAM_ERROR', error = null) {
       closeSession(this, message, code, error)
@@ -382,8 +422,13 @@ function createSession(sessionId, settings, options) {
     if (session.closed) return
     session.connected = true
     if (session.rdpClient) session.rdpClient.connected = true
-    // RDP 通道就绪后，把浏览器先粘贴进来的内容同步到远端剪贴板
-    if (session.rdpClient && session.rdpClient.cliprdr) {
+    // 通道就绪后，把浏览器先粘贴进来的内容同步到远端剪贴板
+    if (session.connectionType === 'vnc') {
+      if (session.clipboard.kind === 'text' && session.clipboard.text && session.vncClient
+        && typeof session.vncClient.sendCutText === 'function') {
+        session.vncClient.sendCutText(session.clipboard.text)
+      }
+    } else if (session.rdpClient && session.rdpClient.cliprdr) {
       if (session.clipboard.kind === 'files' && session.clipboard.files.length) {
         session.rdpClient.cliprdr.setClipboardFiles(session.clipboard.files)
       } else if (session.clipboard.text) {
@@ -416,7 +461,13 @@ function createSession(sessionId, settings, options) {
       })
       session.rdpClient = client
       // 补齐 rdpjs cliprdr 的文件传输能力（文本通道原本已支持）
-      patchCliprdrClient(client.cliprdr)
+      patchCliprdrClient(client.cliprdr, (message) => session.log('cliprdr:', message))
+      if (client.cliprdr) {
+        // 远端复制文件：网关拉取完文件内容后广播给浏览器下载
+        client.cliprdr.on('clipboard-files', (files) => {
+          if (!session.closed) session.broadcastClipboardFiles(files)
+        })
+      }
       client.on('connect', onRdpConnect)
       client.on('bitmap', onBitmap)
       client.on('clipboard', (text) => {
@@ -479,6 +530,12 @@ function createSession(sessionId, settings, options) {
         onRdpConnect()
       })
       client.on('framebuffer', onFramebuffer)
+      // VNC 远端复制文本（ServerCutText）：广播给浏览器
+      client.on('cuttext', (payload) => {
+        if (session.closed) return
+        const text = payload && typeof payload === 'object' ? payload.text : payload
+        if (text) session.broadcastClipboard(String(text))
+      })
       client.on('resize', (info) => {
         if (session.closed || !info) return
         session.width = info.width

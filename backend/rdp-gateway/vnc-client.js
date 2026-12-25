@@ -22,6 +22,76 @@ const EventEmitter = require('events')
 const SEC_NONE = 1
 const SEC_VNC_AUTH = 2 // RFB 规范：VNC Authentication = 2（不是 3）
 const SEC_TIGHT = 16
+/** 构造 GBK 编码表：从 Node 内置 TextDecoder('gbk') 反查，无需额外依赖 */
+let gbkEncodeMap = null
+function buildGbkEncodeMap() {
+  const decoder = new TextDecoder('gbk')
+  const map = new Map()
+  for (let lead = 0x81; lead <= 0xfe; lead += 1) {
+    for (let trail = 0x40; trail <= 0xfe; trail += 1) {
+      if (trail === 0x7f) continue
+      const ch = decoder.decode(Uint8Array.of(lead, trail))
+      if (ch && ch.length === 1 && ch !== '\ufffd' && !map.has(ch)) {
+        map.set(ch, [lead, trail])
+      }
+    }
+  }
+  return map
+}
+
+/** 把字符串编码为 GBK 字节；遇到无法映射的字符返回 null */
+function encodeGbk(text) {
+  const bytes = []
+  for (const ch of String(text)) {
+    const code = ch.codePointAt(0)
+    if (code < 0x80) { bytes.push(code); continue }
+    if (!gbkEncodeMap) gbkEncodeMap = buildGbkEncodeMap()
+    const pair = gbkEncodeMap.get(ch)
+    if (!pair) return null
+    bytes.push(pair[0], pair[1])
+  }
+  return Buffer.from(bytes)
+}
+
+/**
+ * 解码 VNC 剪贴板文本字节：
+ * - ASCII / 合法 UTF-8（部分服务端的 UTF-8 扩展）直接解码；
+ * - 中文 Windows 上的 TightVNC/UltraVNC 等标准 CutText 使用本地 ANSI 代码页（GBK）解码；
+ * - 其余按 ISO-8859-1 兜底。
+ */
+function decodeVncText(buf) {
+  if (!buf || buf.length === 0) return ''
+  let hasHigh = false
+  for (const b of buf) { if (b >= 0x80) { hasHigh = true; break } }
+  if (!hasHigh) return buf.toString('ascii')
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf) } catch { /* 继续 */ }
+  try { return new TextDecoder('gbk', { fatal: true }).decode(buf) } catch { /* 继续 */ }
+  return buf.toString('latin1')
+}
+
+/** 选择发送用的 VNC CutText 编码：纯 Latin-1 用 ISO-8859-1，含中文等字符用 GBK（中文 Windows 服务端 ACP） */
+function encodeVncCutText(text) {
+  const value = String(text ?? '')
+  for (const ch of value) {
+    if (ch.codePointAt(0) > 0xff) {
+      const gbk = encodeGbk(value)
+      if (gbk) return gbk
+      // 含 GBK 无法表示的字符：逐字符替换为 '?'
+      const bytes = []
+      for (const c of value) {
+        if (c.codePointAt(0) < 0x80) bytes.push(c.codePointAt(0))
+        else {
+          const pair = (gbkEncodeMap || (gbkEncodeMap = buildGbkEncodeMap())).get(c)
+          if (pair) bytes.push(pair[0], pair[1])
+          else bytes.push(0x3f)
+        }
+      }
+      return Buffer.from(bytes)
+    }
+  }
+  return Buffer.from(value, 'latin1')
+}
+
 const ENC_RAW = 0
 const ENC_COPY_RECT = 1
 const ENC_RRE = 2
@@ -512,7 +582,7 @@ class VNCClient extends EventEmitter {
   }
 
   _consumeUpdate() {
-    if (this._buffer.length < 4) return false
+    if (this._buffer.length < 1) return false
     const type = this._buffer[0]
     if (type !== 0) {
       // 服务端还可能下发 SetColourMapEntries / ServerBell / ServerCutText 等消息
@@ -522,6 +592,7 @@ class VNCClient extends EventEmitter {
       this._fail(new Error(`意外的 VNC 消息类型：${type}`))
       return false
     }
+    if (this._buffer.length < 4) return false
     const count = this._buffer.readUInt16BE(2)
     this._buffer = this._buffer.subarray(4)
     if (count === 0) {
@@ -544,21 +615,21 @@ class VNCClient extends EventEmitter {
       return 'skipped'
     }
     if (type === 1) {
-      // SetColourMapEntries：1 填充 + 2 起始色 + 2 颜色数 + 6/色
-      if (this._buffer.length < 5) return 'wait'
-      const n = this._buffer.readUInt16BE(3)
-      const need = 5 + n * 6
+      // SetColourMapEntries：type(1) + 填充(1) + 起始色(2) + 颜色数(2) + 6/色
+      if (this._buffer.length < 6) return 'wait'
+      const n = this._buffer.readUInt16BE(4)
+      const need = 6 + n * 6
       if (this._buffer.length < need) return 'wait'
       this._buffer = this._buffer.subarray(need)
       return 'skipped'
     }
     if (type === 3) {
-      // ServerCutText：3 填充 + 4 长度 + 文本
-      if (this._buffer.length < 7) return 'wait'
-      const len = this._buffer.readUInt32BE(3)
-      if (this._buffer.length < 7 + len) return 'wait'
-      const text = this._buffer.subarray(7, 7 + len).toString('utf8')
-      this._buffer = this._buffer.subarray(7 + len)
+      // ServerCutText：type(1) + 填充(3) + 长度(4) + 文本
+      if (this._buffer.length < 8) return 'wait'
+      const len = this._buffer.readUInt32BE(4)
+      if (this._buffer.length < 8 + len) return 'wait'
+      const text = decodeVncText(this._buffer.subarray(8, 8 + len))
+      this._buffer = this._buffer.subarray(8 + len)
       this.emit('cuttext', { text })
       return 'skipped'
     }
@@ -970,6 +1041,17 @@ class VNCClient extends EventEmitter {
     this.socket.write(msg)
   }
 
+  /** 发送客户端剪贴板文本（ClientCutText）：type(1)+填充(3)+长度(4)+ISO-8859-1 文本 */
+  sendCutText(text) {
+    if (!this.socket || this.closed) return
+    const body = encodeVncCutText(text)
+    const msg = Buffer.alloc(8 + body.length)
+    msg[0] = 6 // ClientCutText
+    msg.writeUInt32BE(body.length, 4)
+    body.copy(msg, 8)
+    this.socket.write(msg)
+  }
+
   /** 发送键盘事件：keysym 为 X11 keysym，pressed=1 按下 */
   sendKey(keysym, pressed) {
     if (!this.socket || this.closed) return
@@ -983,6 +1065,7 @@ class VNCClient extends EventEmitter {
 
 module.exports = {
   VNCClient, vncAuthChallenge, desEncryptBlock, desSubkeys,
+  decodeVncText, encodeVncCutText, encodeGbk,
   SEC_NONE, SEC_VNC_AUTH, SEC_TIGHT,
   ENC_RAW, ENC_COPY_RECT, ENC_RRE, ENC_HEXTILE, ENC_TIGHT, ENC_ZRLE,
 }
